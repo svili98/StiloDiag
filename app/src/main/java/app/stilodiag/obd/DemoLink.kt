@@ -16,6 +16,8 @@ class DemoLink(
     private val faultReturnsMs: Long = 20_000,
     private val engineRunning: () -> Boolean = { true },
     private val can: Boolean = false,
+    /** Answer like the ECU of the real car, with its manufacturer blocks. */
+    private val fiat: Boolean = false,
     /** Test hook: extra delay in ms for a command, -1 = never answer, -2 = drop the link. */
     private val glitch: (String) -> Long = { 0 },
 ) : Link {
@@ -145,8 +147,12 @@ class DemoLink(
             "020C00" -> "420C001F40"
             "020D00" -> "420D0046"
             "020F00" -> "420F0041"
-            "0904" -> if (can) "013\r0: 490401463030\r1: 53494D2D54455354\r2: 2D30310000000000" else "NO DATA"
+            "0904" -> if (fiat) "49040131303337\r49040233373138\r49040338393030\r49040430303030" else if (can) "013\r0: 490401463030\r1: 53494D2D54455354\r2: 2D30310000000000" else "NO DATA"
             else -> when {
+                fiat && c == "21A1" -> "61A10BA4101A0064" + w((98 + max(0.0, load() - 25) * 1.95) * 10) +
+                    w((98 + max(0.0, load() - 25) * 1.8) * 10) + w((75 - load() * 0.4) * 100) + "03FA0B0F" + w((80 + 273.15) * 10) + "0B16"
+                fiat && c == "21A0" -> "61A0" + w(rpm()) + "000000440233" + "01F2012D01F00C560C600779"
+                fiat && c in listOf("21A2", "21A3") -> "61" + c.drop(2) + "02500000AA80000803370111009D00500178028C"
                 c == "2101" -> "6101" + w(rpm()) + w(120.0) + "0055"
                 c == "2110" -> "61105A4641313932303030303030303030303030" + "11"
                 c.startsWith("21") -> "7F2112"

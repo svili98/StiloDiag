@@ -26,7 +26,9 @@ class AppLog(private val dir: File, private val maxBytes: Long = 2_000_000) {
         }
     }
 
-    fun error(what: String, e: Throwable) = line("GREŠKA $what\n${e.stackTraceToString().trim()}")
+    /** Broken links are everyday events and get one line; anything else gets its full trace. */
+    fun error(what: String, e: Throwable) =
+        line("GREŠKA $what" + if (e is IOException) ": ${e.javaClass.simpleName}: ${e.message}" else "\n${e.stackTraceToString().trim()}")
 
     /** Older part first. Throws if the target cannot be written. */
     @Synchronized

@@ -63,10 +63,13 @@ class ObdTest {
         }
     }
 
-    @Test fun clearRefusedWithEngineRunning() = runBlocking {
+    @Test fun clearWithEngineRunningNeedsConfirmation() = runBlocking {
         val s = ObdSession.open(Elm(DemoLink(replyMs = 1)))
-        assertTrue(s.clearCodes(0) is ClearResult.Refused)
+        val r = s.clearCodes(0)
+        assertTrue((r as ClearResult.NeedsConfirm).situation.contains("kreće"))
         assertEquals(listOf("P0046"), s.readCodes().stored)
+        val done = s.clearCodes(0, confirmed = true)
+        assertEquals(emptyList<String>(), (done as ClearResult.Done).after.stored)
     }
 
     @Test fun clearWorksWithEngineOff() = runBlocking {
@@ -88,6 +91,13 @@ class ObdTest {
         assertTrue(ObdSession.open(Elm(link)).clearCodes(0) is ClearResult.Refused)
     }
 
+    @Test fun confirmedClearRefusedByEcuIsNotSuccess() = runBlocking {
+        val link = Override(DemoLink(replyMs = 1), "04", "7F0422") { true }
+        val s = ObdSession.open(Elm(link))
+        assertTrue(s.clearCodes(0, confirmed = true) is ClearResult.Refused)
+        assertEquals(listOf("P0046"), s.readCodes().stored)
+    }
+
     @Test fun noAnswerIsNotNoCodes() = runBlocking {
         val inner = DemoLink(replyMs = 1)
         var fake = false
@@ -103,7 +113,7 @@ class ObdTest {
 
     @Test fun lateReplyIsNotMistakenForNextAnswer() = runBlocking {
         var slow = false
-        val s = ObdSession.open(Elm(DemoLink(replyMs = 1, glitch = { if (slow && it == "0105") 3500 else 0 })))
+        val s = ObdSession.open(Elm(DemoLink(replyMs = 1, glitch = { if (slow && it.startsWith("0105")) 3500 else 0 })))
         slow = true
         val late = s.read(Sensors.of(0x05)!!)
         assertNull(late.value)
@@ -179,6 +189,84 @@ class ObdTest {
         assertEquals(20.0, value("71.s", 0x03, 102, 51, 0, 0, 0)!!, 0.01)
         assertNull("too short", value("70.s", 0x03, 0x14))
         assertEquals("70.z", Sensors.all.single { it.key == "70.s" }.pairKey)
+    }
+
+    /** Bytes read from the real car at idle, 851 rpm, MAP 97-98 kPa, coolant 36 °C, intake 9-10 °C. */
+    @Test fun fiatBlockOfTheRealCar() {
+        val a1 = "0BA4101A0064040303D11D4C03FA0B0F0C170B16".chunked(2).map { it.toInt(16) }.toIntArray()
+        fun v(k: String) = Sensors.fiat.single { it.key == k }.value(a1)!!
+        assertEquals(102.7, v("A1.z"), 0.001)
+        assertEquals(97.7, v("A1.s"), 0.001)
+        assertEquals(75.0, v("A1.d"), 0.001)
+        assertEquals(36.35, v("A1.c"), 0.01)
+        assertEquals(9.95, v("A1.i"), 0.01)
+        assertTrue(Sensors.fiatBlockFits(a1, 97.0, 36.0))
+        assertFalse("other pressure", Sensors.fiatBlockFits(a1, 140.0, 36.0))
+        assertFalse("other temperature", Sensors.fiatBlockFits(a1, 97.0, 80.0))
+        assertFalse("too short", Sensors.fiatBlockFits(a1.copyOf(10), 97.0, 36.0))
+        assertNull(Sensors.fiat.single { it.key == "A1.s" }.value(a1.copyOf(18)))
+    }
+
+    @Test fun fiatBlocksOnlyOnTheKnownEcu() = runBlocking {
+        fun spy(inner: Link) = object : Link by inner {
+            val sent = mutableListOf<String>()
+            override fun write(bytes: ByteArray) {
+                sent += String(bytes).trim()
+                inner.write(bytes)
+            }
+        }
+        val other = spy(DemoLink(replyMs = 1))
+        assertFalse(ObdSession.open(Elm(other)).fiatBlocks)
+        assertTrue("unknown ECU is not asked", other.sent.none { it.startsWith("21") })
+        val off = spy(DemoLink(replyMs = 1, fiat = true, engineRunning = { false }))
+        assertFalse(ObdSession.open(Elm(off), useFiatBlocks = false).fiatBlocks)
+        assertTrue(off.sent.none { it.startsWith("21") })
+        // 010B in the demo moves with the load, so compare over a few tries
+        var s: ObdSession? = null
+        for (i in 1..5) {
+            s = ObdSession.open(Elm(DemoLink(replyMs = 1, fiat = true)))
+            if (s.fiatBlocks) break
+        }
+        assertTrue(s!!.fiatBlocks)
+        val seen = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        val m = Monitor(s, { s.sensors }, { x, _, _ -> seen.merge(x.key, 1, Int::plus) }, { _, _ -> }, {}, {}, { true }, 500)
+        withTimeoutOrNull(6000) { m.run() }
+        for (k in listOf("A1.z", "A1.s", "A1.d", "A0", "0C", "0B")) assertTrue("$k $seen", (seen[k] ?: 0) > 3)
+        assertEquals("codes still read between blocks", listOf("P0046"), s.readCodes().stored)
+    }
+
+    @Test fun retriesWhenTheEcuStillHoldsTheOldSession() = runBlocking {
+        ObdSession.sessionTimeoutMs = 10
+        var refuse = 1
+        val link = Override(DemoLink(replyMs = 1), "0100", "BUS INIT: ERROR") { refuse-- > 0 }
+        val s = ObdSession.open(Elm(link))
+        assertEquals("the same protocol again, no searching", listOf("ATSP5"), link.sent.filter { it.startsWith("ATSP") })
+        assertTrue(link.sent.indexOf("ATPC") in 0 until link.sent.indexOf("ATZ"))
+        assertTrue(0x0C in s.supported)
+    }
+
+    /** What the real adapter did: the end of a reply came only after something else was sent. */
+    @Test fun stuckReplyIsRecoveredWithoutLosingTheLink() = runBlocking {
+        val inner = DemoLink(replyMs = 1)
+        var stuck = false
+        var arm = false
+        val link = object : Link by inner {
+            override fun write(bytes: ByteArray) {
+                val c = String(bytes).trim()
+                if (arm && c == "0105") {
+                    arm = false
+                    stuck = true
+                } else if (!stuck || c == "ATI") {
+                    stuck = false
+                    inner.write(bytes)
+                }
+            }
+        }
+        val elm = Elm(link)
+        val s = ObdSession.open(elm)
+        arm = true
+        assertTrue(elm.send("0105", 300).timedOut)
+        assertEquals(80.0, s.read(Sensors.of(0x05)!!).value!!, 0.0)
     }
 
     @Test fun otherDecodes() {
@@ -286,12 +374,12 @@ class ObdTest {
         assertEquals('5', ObdSession.open(Elm(DemoLink(replyMs = 1))).protocolDigit)
     }
 
-    @Test fun clearRefusedWhenEngineStateIsUnknown() = runBlocking {
+    @Test fun clearNeedsConfirmationWhenEngineStateIsUnknown() = runBlocking {
         var on = false
         val link = Override(DemoLink(replyMs = 1, engineRunning = { false }), "010C", "NO DATA") { on }
         val s = ObdSession.open(Elm(link))
         on = true
-        assertTrue(s.clearCodes(0) is ClearResult.Refused)
+        assertTrue(s.clearCodes(0) is ClearResult.NeedsConfirm)
         assertFalse("04" in link.sent)
     }
 
@@ -380,6 +468,9 @@ class ObdTest {
         val out = File(dir, "izvoz.txt")
         log.exportTo(out)
         val text = out.readText()
+        log.error("mreža", IOException("kratko"))
+        log.exportTo(out)
+        assertTrue(out.readText().trimEnd().endsWith("GREŠKA mreža: IOException: kratko"))
         assertTrue(text.contains("razlog") && text.contains("ObdTest"))
         assertTrue(text.indexOf("red 48") < text.indexOf("red 49"))
         assertFalse(text.contains("red 0\n"))

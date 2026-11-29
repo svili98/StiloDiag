@@ -43,8 +43,11 @@ class Monitor(
             if (boost != null) for (pid in listOf(0x0B, 0x33))
                 if (groups.none { it.pid == pid }) session.sensors.firstOrNull { it.pid == pid }?.let { groups += Group(pid, listOf(it)) }
 
-            val high = groups.filter { it.rate == Rate.High }
-            val medium = groups.filter { it.rate == Rate.Medium }
+            // The manufacturer block carries the same pressure sensor, finer; no need to read it twice as often.
+            val hasBlock = groups.any { it.pid == Sensors.BLOCK + 0xA1 }
+            fun rate(g: Group) = if (hasBlock && g.pid == 0x0B) Rate.Medium else g.rate
+            val high = groups.filter { rate(it) == Rate.High }
+            val medium = groups.filter { rate(it) == Rate.Medium }
             val low = groups.filter { it.rate == Rate.Low }
             val round = high.toMutableList()
             repeat(minOf(2, medium.size)) { round += medium[mediumIndex++ % medium.size] }

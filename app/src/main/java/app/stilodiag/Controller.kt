@@ -40,6 +40,8 @@ data class AppState(
     val status: String = "Nije povezano",
     /** True when [status] explains a failure, not just the current state. */
     val failed: Boolean = false,
+    /** Clearing waits for the user to confirm this situation (engine running, car moving). */
+    val clearSituation: String? = null,
     val internet: Internet = Internet.None,
     /** The adapter's WiFi was joined by the app, next to mobile data. */
     val viaApp: Boolean = false,
@@ -113,14 +115,21 @@ class Controller(private val context: Context, private val log: AppLog) {
         get() = prefs.getString("password", "")!!
         set(v) = prefs.edit { putString("password", v) }
 
-    /** Always join through the app, even when the phone is already on the adapter's WiFi. */
+    /**
+     * Join through the app first. On by default: a WiFi without internet joined in the settings gets
+     * dropped by some phones after a few seconds (seen on Xiaomi), one joined by the app does not.
+     */
     var alwaysViaApp: Boolean
-        get() = prefs.getBoolean("viaApp", false)
+        get() = prefs.getBoolean("viaApp", true)
         set(v) = prefs.edit { putBoolean("viaApp", v) }
     /** Try every protocol, for a different car; otherwise only the known one and K-line. */
     var searchAll: Boolean
         get() = prefs.getBoolean("searchAll", false)
         set(v) = prefs.edit { putBoolean("searchAll", v) }
+    /** Manufacturer blocks (commanded boost, solenoid duty) on ECUs where they are known. */
+    var fiatBlocks: Boolean
+        get() = prefs.getBoolean("fiat", true)
+        set(v) = prefs.edit { putBoolean("fiat", v) }
     private var lastProtocol: String?
         get() = prefs.getString("protocol", null)?.takeIf { it.length == 1 && it[0] in "123456789A" }
         set(v) = prefs.edit { putString("protocol", v) }
@@ -202,11 +211,13 @@ class Controller(private val context: Context, private val log: AppLog) {
                 _state.update { it.copy(conn = ConnState.Off, failed = true, status = WIFI_GONE) }
             }
         }
-        val s = ObdSession.open(Elm(l, ::onLine), protocols(prompt)) { msg -> _state.update { it.copy(status = msg) } }
+        val s = ObdSession.open(
+            Elm(l, ::onLine), protocols(prompt), fiatBlocks,
+            onProtocol = { if (!demo && it in "123456789A") lastProtocol = it.toString() },
+        ) { msg -> _state.update { it.copy(status = msg) } }
         currentCoroutineContext().ensureActive()
         session = s
         if (net?.viaApp == true) asksLeft = 2
-        if (!demo) lastProtocol = s.protocolDigit.toString()
         log.line("Povezano: ${s.adapter}, ${s.protocol}, PID: ${s.supported.joinToString(" ") { "%02X".format(it) }}")
         _state.update {
             it.copy(
@@ -237,41 +248,48 @@ class Controller(private val context: Context, private val log: AppLog) {
         var homeWifi = false
         var joined = false
         val canAsk = Build.VERSION.SDK_INT >= 29
+        val appFirst = canAsk && prompt && alwaysViaApp
+        if (appFirst) askForNetwork()?.let { return it }
         // When reconnecting, a WiFi the phone rejoined by itself is the quietest way back.
-        if (!(canAsk && alwaysViaApp && prompt)) {
-            status("Tražim WiFi…")
-            AdapterNetwork.joined(context)?.let { n ->
-                net = n
-                joined = true
-                homeWifi = n.hasInternet
-                log.line("WiFi na koji je telefon povezan: ${describe(n)}")
-                find(n)?.let { return it }
-                releaseNet()
-            }
-        }
-        if (canAsk && (prompt || asksLeft > 0)) {
-            if (!context.getSystemService(WifiManager::class.java).isWifiEnabled)
-                throw IOException("WiFi na telefonu je isključen. Uključi ga i pokušaj ponovo.")
-            if (!prompt) asksLeft--
-            status("Izaberi mrežu adaptera u prozoru koji otvara Android…")
-            log.line("Tražim od Androida WiFi adaptera (${if (ssid.isEmpty()) "ime sadrži OBD" else "ime zadato"})")
-            val n = AdapterNetwork.ask(context, ssid, password) ?: throw IOException(
-                "WiFi adaptera nije izabran ili nije pronađen. Proveri da je kontakt uključen. " +
-                    "Ako ime mreže ne sadrži „OBD“, upiši ga pod Napredno."
-            )
+        status("Tražim WiFi…")
+        AdapterNetwork.joined(context)?.let { n ->
             net = n
-            log.line("WiFi dobijen kroz aplikaciju: ${describe(n)}")
-            find(n)?.let { return it }
+            joined = true
+            homeWifi = n.hasInternet
+            // Reconnecting goes on for a long time, so it must not keep knocking on a home router.
+            val stranger = !prompt && n.hasInternet && !manual && lastHost !in n.routers()
+            log.line("WiFi na koji je telefon povezan: ${describe(n)}${if (stranger) ", nije adapter" else ""}")
+            if (!stranger) find(n)?.let { return it }
             releaseNet()
-            throw IOException("Povezan si na WiFi, ali na njemu nema ELM327 adaptera. Ako znaš adresu, upiši je pod Napredno.")
+        }
+        if (canAsk && !appFirst && (prompt || asksLeft > 0)) {
+            if (!prompt) asksLeft--
+            askForNetwork()?.let { return it }
         }
         throw IOException(
             when {
+                appFirst || (canAsk && prompt) -> "WiFi adaptera nije izabran ili nije pronađen. Proveri da je kontakt uključen. " +
+                    "Ako ime mreže ne sadrži „OBD“, upiši ga pod Napredno."
                 !joined -> "Telefon nije povezan na WiFi adaptera."
                 homeWifi -> "Ovo izgleda kao kućni WiFi, jer ima internet. Poveži se na WiFi adaptera."
                 else -> "Adapter nije pronađen na ovom WiFi-ju. Proveri kontakt i da je Car Scanner ugašen."
             }
         )
+    }
+
+    /** Null when the user picked nothing or nothing was found. */
+    @androidx.annotation.RequiresApi(29)
+    private suspend fun askForNetwork(): Link? {
+        if (!context.getSystemService(WifiManager::class.java).isWifiEnabled)
+            throw IOException("WiFi na telefonu je isključen. Uključi ga i pokušaj ponovo.")
+        status("Izaberi mrežu adaptera u prozoru koji otvara Android…")
+        log.line("Tražim od Androida WiFi adaptera (${if (ssid.isEmpty()) "ime sadrži OBD" else "ime zadato"})")
+        val n = AdapterNetwork.ask(context, ssid, password) ?: return null
+        net = n
+        log.line("WiFi dobijen kroz aplikaciju: ${describe(n)}")
+        find(n)?.let { return it }
+        releaseNet()
+        throw IOException("Povezan si na WiFi, ali na njemu nema ELM327 adaptera. Ako znaš adresu, upiši je pod Napredno.")
     }
 
     private fun describe(n: AdapterNetwork) =
@@ -361,7 +379,7 @@ class Controller(private val context: Context, private val log: AppLog) {
         _state.update {
             it.copy(
                 conn = ConnState.Off, failed = false, status = "Nije povezano", monitoring = false, sensors = emptyList(),
-                codes = null, freeze = null, rate = 0.0, viaApp = false, canRetryNetwork = false,
+                codes = null, freeze = null, rate = 0.0, viaApp = false, canRetryNetwork = false, clearSituation = null,
             )
         }
     }
@@ -401,6 +419,8 @@ class Controller(private val context: Context, private val log: AppLog) {
     }
 
     private fun progress(text: String) = _state.update { it.copy(busy = text) }
+
+    fun cancelClear() = _state.update { it.copy(clearSituation = null) }
 
     fun readCodes() = job("Čitam greške…") { s ->
         val codes = s.readCodes()
@@ -445,11 +465,11 @@ class Controller(private val context: Context, private val log: AppLog) {
     }
 
     /** Clearing also erases the freeze frame, so nothing is cleared unless the evidence was saved first. */
-    fun clearCodes() = job("Čuvam izveštaj pre brisanja…") { s ->
-        if (_state.value.monitoring) {
-            say("Prvo zaustavi praćenje.")
-            return@job
-        }
+    fun clearCodes(confirmed: Boolean = false) = job("Proveravam stanje pre brisanja…") { s ->
+        val situation = s.clearSituation()
+        _state.update { it.copy(clearSituation = if (confirmed) null else situation) }
+        if (situation != null && !confirmed) return@job
+        progress("Čuvam izveštaj pre brisanja…")
         if (s.readCodes().stored == null) {
             say("ECU nije odgovorio na čitanje grešaka, pa brisanje nije pokušano.")
             return@job
@@ -462,9 +482,11 @@ class Controller(private val context: Context, private val log: AppLog) {
             throw IOException("Izveštaj nije sačuvan, greške NISU obrisane. ${e.message}", e)
         }
         progress("Brišem greške…")
-        when (val r = s.clearCodes()) {
+        onEvent("Brisanje grešaka na zahtev korisnika. ${situation ?: "Motor ne radi."}")
+        when (val r = s.clearCodes(confirmed = confirmed)) {
+            is ClearResult.NeedsConfirm -> _state.update { it.copy(clearSituation = r.situation) }
             is ClearResult.Refused -> {
-                log.line("Brisanje odbijeno: ${r.reason}")
+                onEvent("Brisanje nije uspelo: ${r.reason}")
                 say(r.reason)
             }
             is ClearResult.Done -> {
@@ -539,14 +561,16 @@ class Controller(private val context: Context, private val log: AppLog) {
                     if (!isActive) break
                     log.error("tokom praćenja", e)
                     onEvent("Veza prekinuta: ${explain(e)}")
-                    reconnect()
+                    if (!reconnect()) break
                 }
             }
         }
     }
 
-    private suspend fun reconnect() {
+    /** False when it gave up: without a recording there is nothing to lose, so it does not go on forever. */
+    private suspend fun reconnect(): Boolean {
         var waitMs = 2000L
+        var tries = 0
         while (true) {
             closeLink()
             _state.update { it.copy(conn = ConnState.Connecting, status = "Veza prekinuta, ponovo povezujem…", rate = 0.0) }
@@ -554,7 +578,7 @@ class Controller(private val context: Context, private val log: AppLog) {
             try {
                 open(_state.value.demo, prompt = false)
                 onEvent("Veza ponovo uspostavljena")
-                return
+                return true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -562,7 +586,18 @@ class Controller(private val context: Context, private val log: AppLog) {
                 log.error("pri ponovnom povezivanju", e)
                 onEvent("Ponovno povezivanje nije uspelo: ${e.message}", mark = false)
                 if (!_state.value.demo && Build.VERSION.SDK_INT >= 29 && asksLeft == 0) _state.update { it.copy(canRetryNetwork = true) }
-                waitMs = (waitMs * 2).coerceAtMost(10_000)
+                if (writer == null && ++tries >= 4) {
+                    closeLink()
+                    releaseNet()
+                    _state.update {
+                        it.copy(
+                            conn = ConnState.Off, failed = true, monitoring = false, rate = 0.0, viaApp = false, canRetryNetwork = false,
+                            status = "Veza sa adapterom je izgubljena. ${e.message}",
+                        )
+                    }
+                    return false
+                }
+                waitMs = (waitMs * 2).coerceAtMost(if (writer == null) 10_000 else 30_000)
             }
         }
     }

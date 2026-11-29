@@ -23,6 +23,9 @@ Prati se sve što ECU daje: tabela u `Sensors.kt`, a nepoznati PID-ovi kao sirov
 „Ispitaj Fiat podatke“ čita KWP2000 blokove (servis 21) radi otkrivanja zadatog pritiska i položaja aktuatora. Samo čitanje,
 bez otvaranja dijagnostičke sesije; VIN se u zapisu prikriva.
 
+Na ECU-u čiji su blokovi poznati (softver 1037371889, Stilo 1.9 JTD 115) blok A1 daje zadati i stvarni pritisak i rad solenoida.
+Koristi se samo ako se pri povezivanju slaže sa standardnim OBD vrednostima.
+
 ## Log
 
 Redovi sa `#` su zaglavlje. Svaki red podataka je jedno očitavanje, jer adapter čita vrednosti jednu po jednu:

@@ -134,6 +134,29 @@ object Sensors {
         add(two(0x4E, "Vreme od brisanja", "min", Rate.Low) { w(it).toDouble() })
     }
 
+    /**
+     * Blocks of the Bosch ECU in the Stilo 1.9 JTD 115 (software [fiatSoftware]), read with KWP2000 service 21.
+     * Found by scanning that car: RPM, actual boost, intake and coolant temperature agree with standard OBD.
+     * The rest of each block is unknown and kept as raw bytes in the log.
+     */
+    const val BLOCK = 0x2100
+    val fiatSoftware = listOf("1037371889")
+    private fun kelvin(d: IntArray, word: Int) = w(d, word * 2) / 10.0 - 273.15
+    val fiat: List<Sensor> = listOf(
+        Sensor(BLOCK + 0xA1, "A1.z", "Pritisak turbine (Fiat), zadato", "kPa", 20, Rate.High) { w(it, 6) / 10.0 },
+        Sensor(BLOCK + 0xA1, "A1.s", "Pritisak turbine (Fiat), stvarno", "kPa", 20, Rate.High, pairKey = "A1.z") { w(it, 8) / 10.0 },
+        Sensor(BLOCK + 0xA1, "A1.d", "Solenoid turbine, rad (Fiat)", "%", 20, Rate.High) { w(it, 10) / 100.0 },
+        Sensor(BLOCK + 0xA1, "A1.c", "Temperatura motora (Fiat)", "°C", 20, Rate.Low) { kelvin(it, 8) },
+        Sensor(BLOCK + 0xA1, "A1.i", "Temperatura usisa (Fiat)", "°C", 20, Rate.Low) { kelvin(it, 7) },
+        Sensor(BLOCK + 0xA0, "A0", "Fiat blok A0 (sirovo, prvo su obrtaji)", "", 2, Rate.Medium) { w(it).toDouble() },
+        Sensor(BLOCK + 0xA2, "A2", "Fiat blok A2 (sirovo)", "", 2, Rate.Low) { w(it).toDouble() },
+        Sensor(BLOCK + 0xA3, "A3", "Fiat blok A3 (sirovo)", "", 2, Rate.Low) { w(it).toDouble() },
+    )
+
+    /** Does block A1 say the same as standard OBD read at the same time? If not, it means something else on this car. */
+    fun fiatBlockFits(a1: IntArray, mapKpa: Double, coolant: Double): Boolean =
+        a1.size >= 20 && abs(w(a1, 8) / 10.0 - mapKpa) <= 8 && abs(kelvin(a1, 8) - coolant) <= 4
+
     private val byPid = all.groupBy { it.pid }
 
     /** Status words and fixed facts, shown in the report but pointless to follow. */
@@ -149,7 +172,8 @@ object Sensors {
     /** True when an answer is needed to know which values of this PID exist. */
     fun needsSample(pid: Int) = byPid[pid]?.any { it.maskBit >= 0 } == true
 
-    fun available(supported: Set<Int>, samples: Map<Int, IntArray>, adapterVolts: Boolean): List<Sensor> = buildList {
+    fun available(supported: Set<Int>, samples: Map<Int, IntArray>, adapterVolts: Boolean, fiatBlocks: Boolean = false): List<Sensor> = buildList {
+        if (fiatBlocks) addAll(fiat)
         for (s in all) if (s.pid in supported && (s.maskBit < 0 || samples[s.pid]?.let(s::value) != null)) add(s)
         if (0x0B in supported && 0x33 in supported) add(0, boost)
         if (adapterVolts) add(adapterVoltage)
@@ -158,7 +182,7 @@ object Sensors {
 
     /** What matters for a boost fault, for the "Turbo" preset. */
     val turboKeys = setOf(
-        "70.z", "70.s", "71.z", "71.s", "72.z", "72.s", "BOOST", "0B", "87.a", "0C", "04", "49", "10", "0D", "42", "ATRV", "05", "33",
+        "A1.z", "A1.s", "A1.d", "70.z", "70.s", "71.z", "71.s", "72.z", "72.s", "BOOST", "0B", "87.a", "0C", "04", "49", "10", "0D", "42", "ATRV", "05", "33",
     )
 
     fun name(pid: Int) = of(pid)?.name?.substringBefore(", zadato") ?: when (pid) {

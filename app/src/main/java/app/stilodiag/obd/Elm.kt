@@ -87,6 +87,14 @@ class Elm(
     /** KWP2000 service 21: reads one manufacturer data block. Reading only; nothing else of KWP2000 can be sent. */
     suspend fun readLocalId(id: Int): ElmReply = mutex.withLock { exchange("21%02X".format(id and 0xFF), 2500) }
 
+    /** One manufacturer block between normal OBD requests; the header is switched there and back as one step. */
+    suspend fun readBlock(address: Int, id: Int): ElmReply = mutex.withLock {
+        exchange("ATSH81%02XF1".format(address and 0xFF), 2000)
+        val r = exchange("21%02X".format(id and 0xFF), 2500)
+        exchange("ATSHC233F1", 2000)
+        r
+    }
+
     fun transcript(): List<String> = synchronized(transcript) { transcript.toList() }
 
     fun close() = link.close()
@@ -142,22 +150,30 @@ class Elm(
         log("(resync)", false)
         // A space interrupts a running request. A bare CR would make an idle ELM327 repeat its last command.
         link.write(" ".toByteArray())
-        var promptSeen = false
-        val start = System.nanoTime()
-        while ((System.nanoTime() - start) / 1_000_000 < RESYNC_MS) {
-            val chunk = link.read(if (promptSeen) 400 else RESYNC_MS)
-            if (chunk == null) {
-                if (promptSeen) return
-            } else if (chunk.contains('>'.code.toByte())) {
-                promptSeen = true
-            }
-        }
+        if (promptThenQuiet(2000)) return
+        // Seen on a real adapter: the WiFi part sits on the end of a reply until something else is sent.
+        link.write("ATI\r".toByteArray())
+        if (promptThenQuiet(6000)) return
         // Continuing would risk matching answers to the wrong question.
         throw IOException("Adapter je prestao da odgovara.")
     }
 
+    private fun promptThenQuiet(timeoutMs: Int): Boolean {
+        var promptSeen = false
+        val start = System.nanoTime()
+        fun left() = timeoutMs - ((System.nanoTime() - start) / 1_000_000).toInt()
+        while (promptSeen || left() > 0) {
+            val chunk = link.read(if (promptSeen) 500 else left().coerceAtLeast(1))
+            if (chunk == null) {
+                if (promptSeen) return true
+            } else if (chunk.contains('>'.code.toByte())) {
+                promptSeen = true
+            }
+        }
+        return false
+    }
+
     companion object {
-        private const val RESYNC_MS = 10000
 
         /** "ZFA" and the 14 characters after it, as hex: a Fiat VIN. Manufacturer blocks may contain it. */
         private val vin = Regex("5A ?46 ?41(?: ?[0-9A-F]{2}){14}", RegexOption.IGNORE_CASE)
@@ -167,7 +183,7 @@ class Elm(
 
         /** Adapter setup and read-only OBD services. Mode 04, 08 and all others are refused. */
         private val readOnly = Regex(
-            "^AT(Z|I|RV|DP|DPN|E0|L0|S0|AL|H[01]|SP[0-9A]|AT[012])$|^(01|02|09)[0-9A-F]{2,5}$|^(03|07)$"
+            "^AT(Z|I|RV|DP|DPN|PC|E0|L0|S0|AL|H[01]|SP[0-9A]|AT[012])$|^(01|02|09)[0-9A-F]{2,5}$|^(03|07)$"
         )
     }
 }

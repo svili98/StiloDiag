@@ -294,8 +294,8 @@ private fun LinkScreen(c: Controller, st: AppState) = Page {
             Field("Napon (utičnica)", st.voltage)
             Field("Protokol", st.protocol)
             Field("Dostupno za praćenje", "${st.sensors.size} parametara")
-            Field("Pritisak: zadato/stvarno", if (st.sensors.any { it.key == "70.z" }) "dostupno" else "ECU ne daje standardno")
-            Field("Položaj aktuatora", if (st.sensors.any { it.key == "71.s" }) "dostupno" else "ECU ne daje standardno")
+            Field("Pritisak: zadato/stvarno", if (st.sensors.any { it.key == "A1.z" }) "dostupno (Fiat)" else if (st.sensors.any { it.key == "70.z" }) "dostupno" else "ECU ne daje standardno")
+            Field("Aktuator turbine", if (st.sensors.any { it.key == "A1.d" }) "rad solenoida (Fiat)" else if (st.sensors.any { it.key == "71.s" }) "dostupno" else "ECU ne daje standardno")
             Button(onClick = c::makeReport, enabled = st.busy == null && !st.monitoring, modifier = Modifier.fillMaxWidth()) {
                 Text("Napravi izveštaj o autu")
             }
@@ -380,6 +380,7 @@ private fun Step(number: Int, text: String) = Row(
 private class AdvancedForm(
     val open: MutableState<Boolean>, val manual: MutableState<Boolean>, val host: MutableState<String>, val port: MutableState<String>,
     val ssid: MutableState<String>, val password: MutableState<String>, val viaApp: MutableState<Boolean>, val searchAll: MutableState<Boolean>,
+    val fiat: MutableState<Boolean>,
 ) {
     val portNumber get() = port.value.toIntOrNull()?.takeIf { it in 1..65535 }
     val passwordOk get() = password.value.isEmpty() || (password.value.length in 8..63 && password.value.all { it in ' '..'~' })
@@ -395,6 +396,7 @@ private class AdvancedForm(
         c.password = if (ssid.value.isEmpty()) "" else password.value
         c.alwaysViaApp = viaApp.value
         c.searchAll = searchAll.value
+        c.fiatBlocks = fiat.value
     }
 }
 
@@ -408,6 +410,7 @@ private fun rememberAdvancedForm(c: Controller) = AdvancedForm(
     rememberSaveable { mutableStateOf(c.password) },
     rememberSaveable(c.alwaysViaApp) { mutableStateOf(c.alwaysViaApp) },
     rememberSaveable { mutableStateOf(c.searchAll) },
+    rememberSaveable { mutableStateOf(c.fiatBlocks) },
 )
 
 @Composable
@@ -448,6 +451,7 @@ private fun Advanced(f: AdvancedForm) {
         Toggle("Uvek poveži kroz aplikaciju (WiFi i mobilni zajedno)", f.viaApp)
     }
     Toggle("Drugi auto: traži sve protokole", f.searchAll)
+    Toggle("Fiat podaci u praćenju (zadati pritisak, solenoid)", f.fiat)
 }
 
 @Composable
@@ -488,22 +492,29 @@ private fun CodesScreen(c: Controller, st: AppState) = Page {
     if (st.codes != null) {
         OutlinedButton(
             onClick = { confirm = true },
-            enabled = ready && !st.monitoring,
+            enabled = ready,
             colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Obriši greške") }
-        if (st.monitoring) Muted("Brisanje je moguće kad se zaustavi praćenje.")
     }
     // The dialog survives rotation, so it must not outlive the connection it was opened for.
-    if (confirm && ready && !st.monitoring) Confirm(
+    if (confirm && ready) Confirm(
         "Obrisati greške iz ECU-a?",
         "Brišu se sve greške motora i freeze frame, i to se ne može vratiti. " +
             "Pre brisanja aplikacija sama sačuva izveštaj; ako to ne uspe, ne briše ništa.\n\n" +
-            "Motor mora biti ugašen, a kontakt uključen.",
+            "Najsigurnije je sa ugašenim motorom i uključenim kontaktom. Ako motor radi, pitaću još jednom.",
         "Obriši",
-        onDismiss = { confirm = false }, onConfirm = c::clearCodes,
+        onDismiss = { confirm = false }, onConfirm = { c.clearCodes() },
     )
-    LaunchedEffect(ready, st.monitoring) { if (!ready || st.monitoring) confirm = false }
+    LaunchedEffect(ready) { if (!ready) confirm = false }
+    val situation = st.clearSituation
+    if (situation != null && ready) Confirm(
+        situation,
+        "Ipak obrisati greške? ECU može da odbije, a motor može kratko promeniti rad dok se regulacija turbine resetuje. " +
+            "Ako voziš, neka ovo potvrdi saputnik ili prvo stani.",
+        "Ipak obriši",
+        onDismiss = c::cancelClear, onConfirm = { c.clearCodes(confirmed = true) },
+    )
 }
 
 @Composable
