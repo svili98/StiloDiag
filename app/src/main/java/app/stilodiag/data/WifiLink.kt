@@ -46,7 +46,11 @@ class WifiLink private constructor(
     }
 
     companion object {
-        suspend fun open(context: Context, host: String, port: Int): WifiLink {
+        private fun describe(c: NetworkCapabilities) =
+            "internet: ${if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) "da" else "ne"}, " +
+                "VPN: ${if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) "ne" else "da"}"
+
+        suspend fun open(context: Context, host: String, port: Int, log: (String) -> Unit): WifiLink {
             val cm = context.getSystemService(ConnectivityManager::class.java)
             val found = CompletableDeferred<Network?>()
             val callback = object : ConnectivityManager.NetworkCallback() {
@@ -62,11 +66,13 @@ class WifiLink private constructor(
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
+            log("Tražim WiFi mrežu")
             cm.requestNetwork(request, callback, 6000)
             val release: () -> Unit = { runCatching { cm.unregisterNetworkCallback(callback) } }
             var socket: Socket? = null
             try {
                 val network = found.await() ?: throw IOException("Telefon nije povezan na WiFi adaptera.")
+                log("WiFi mreža: $network, ${cm.getNetworkCapabilities(network)?.let(::describe) ?: "bez podataka"}")
                 socket = network.socketFactory.createSocket()
                 socket.tcpNoDelay = true
                 try {
@@ -77,6 +83,7 @@ class WifiLink private constructor(
                             "da je kontakt uključen i da je Car Scanner ugašen.", e
                     )
                 }
+                log("TCP veza sa $host:$port je otvorena")
                 return WifiLink(socket, release)
             } catch (e: Throwable) {
                 runCatching { socket?.close() }

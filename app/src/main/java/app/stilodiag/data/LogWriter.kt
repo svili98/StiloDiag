@@ -29,6 +29,10 @@ class LogWriter(val file: File, header: List<Pair<String, String>>) {
     fun sample(s: Sensor, value: Double, raw: String) =
         row("data", s.key, s.name, "%.3f".format(Locale.ROOT, value), s.unit, raw)
 
+    /** Asked, but no usable answer; [raw] is what came instead. */
+    @Synchronized
+    fun miss(s: Sensor, raw: String) = row("miss", s.key, s.name, "", s.unit, raw)
+
     /** Events are flushed at once, so they survive if the phone kills the app. */
     @Synchronized
     fun event(text: String) {

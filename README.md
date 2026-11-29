@@ -15,7 +15,12 @@ su ograničene na čitanje u `Elm.kt`. VIN se ne čita.
 
 Redovi sa `#` su zaglavlje. Svaki red podataka je jedno očitavanje, jer adapter čita vrednosti jednu po jednu:
 
-`time,elapsed_ms,kind,pid,name,value,unit,raw` (`kind` je `data` ili `event`)
+`time,elapsed_ms,kind,pid,name,value,unit,raw` (`kind` je `data`, `miss` kad nema odgovora, ili `event`)
+
+## Dnevnik
+
+Aplikacija stalno vodi dnevnik (povezivanje, komande, greške, pad aplikacije), najviše oko 4 MB.
+Šalje se dugmetom na kartici Veza.
 
 ## Build
 

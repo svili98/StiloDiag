@@ -163,6 +163,10 @@ private fun LinkScreen(c: Controller, st: AppState) = Page {
             Text(if (st.conn == ConnState.On) "Prekini vezu" else "Odustani")
         }
     }
+    val context = LocalContext.current
+    HorizontalDivider()
+    OutlinedButton(onClick = { c.exportDiary()?.let { share(context, it) } }, Modifier.fillMaxWidth()) { Text("Pošalji dnevnik") }
+    Muted("Dnevnik beleži povezivanje, komande i greške, i kad veza ne uspe. Ostaje na telefonu dok ga ne pošalješ.")
 }
 
 @Composable

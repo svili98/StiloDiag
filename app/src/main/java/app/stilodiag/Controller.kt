@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import app.stilodiag.data.AppLog
 import app.stilodiag.data.LogWriter
 import app.stilodiag.data.WifiLink
 import app.stilodiag.obd.*
@@ -50,7 +51,10 @@ data class ChartData(
     val marks: List<Mark> = emptyList(),
 )
 
-class Controller(private val context: Context) {
+/** Storage trouble, kept apart from IOException, which here means the adapter link broke. */
+class StorageException(message: String, cause: Throwable) : Exception(message, cause)
+
+class Controller(private val context: Context, private val log: AppLog) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private val logDir = File(context.filesDir, "logs").apply { mkdirs() }
@@ -85,10 +89,15 @@ class Controller(private val context: Context) {
     fun connect(demo: Boolean) {
         if (_state.value.conn != ConnState.Off) return
         _state.update { it.copy(conn = ConnState.Connecting, demo = demo, status = "Povezujem…") }
+        log.line("Povezivanje: ${if (demo) "DEMO" else "$host:$port"}")
         connectJob = scope.launch {
             try {
                 open(demo)
-            } catch (e: IOException) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isActive) return@launch // the user gave up; disconnect() takes care of the rest
+                log.error("pri povezivanju", e)
                 closeLink()
                 _state.update { it.copy(conn = ConnState.Off, status = e.message ?: "Povezivanje nije uspelo.") }
             }
@@ -97,17 +106,23 @@ class Controller(private val context: Context) {
 
     private suspend fun open(demo: Boolean) {
         closeLink()
-        val l = if (demo) DemoLink(engineRunning = { _state.value.monitoring }) else WifiLink.open(context, host, port)
+        val l = if (demo) DemoLink(engineRunning = { _state.value.monitoring }) else WifiLink.open(context, host, port, log::line)
         link = l
-        val s = ObdSession.open(Elm(l)) { msg -> _state.update { it.copy(status = msg) } }
+        val s = ObdSession.open(Elm(l, ::onLine)) { msg -> _state.update { it.copy(status = msg) } }
         currentCoroutineContext().ensureActive()
         session = s
+        log.line("Povezano: ${s.adapter}, ${s.protocol}, PID: ${s.supported.joinToString(" ") { "%02X".format(it) }}")
         _state.update {
             it.copy(
                 conn = ConnState.On, status = if (demo) "Povezano (DEMO)" else "Povezano",
                 adapter = s.adapter, voltage = s.voltage, protocol = s.protocol, sensors = s.sensors,
             )
         }
+    }
+
+    /** Everything goes to the diary, except good answers while following values, which would flood it. */
+    private fun onLine(text: String, ok: Boolean) {
+        if (!ok || !_state.value.monitoring || _state.value.conn == ConnState.Connecting) log.line("  $text")
     }
 
     private fun closeLink() {
@@ -117,6 +132,7 @@ class Controller(private val context: Context) {
     }
 
     fun disconnect() {
+        log.line("Prekid na zahtev korisnika")
         scope.launch {
             stopRecording()
             monitorJob?.cancel()
@@ -140,10 +156,17 @@ class Controller(private val context: Context) {
         val s = session ?: return
         if (_state.value.busy != null) return
         _state.update { it.copy(busy = text) }
+        log.line(text)
         scope.launch {
             try {
                 block(s)
-            } catch (e: IOException) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: StorageException) {
+                log.error("pri čuvanju fajla", e)
+                say(e.message!!)
+            } catch (e: Exception) {
+                log.error("tokom posla: $text", e)
                 say(e.message ?: "Greška u vezi.")
                 // While monitoring, the monitor loop notices the broken link itself and reconnects.
                 if (!_state.value.monitoring && session === s) {
@@ -176,7 +199,12 @@ class Controller(private val context: Context) {
             if (_state.value.demo) " - DEMO, NIJE SA AUTA" else ""
         val text = s.buildReport(title, full, ::progress)
         val file = newFile(kind, "txt")
-        file.writeText(text)
+        try {
+            file.writeText(text)
+        } catch (e: IOException) {
+            file.delete()
+            throw StorageException("Fajl ne može da se sačuva (pun telefon?): ${e.message}", e)
+        }
         refreshFiles()
         return file
     }
@@ -193,12 +221,17 @@ class Controller(private val context: Context) {
         }
         val f = try {
             saveReport(s, "pre-brisanja", full = false)
+        } catch (e: StorageException) {
+            throw StorageException("Greške NISU obrisane. ${e.message}", e)
         } catch (e: IOException) {
             throw IOException("Izveštaj nije sačuvan, greške NISU obrisane. ${e.message}", e)
         }
         progress("Brišem greške…")
         when (val r = s.clearCodes()) {
-            is ClearResult.Refused -> say(r.reason)
+            is ClearResult.Refused -> {
+                log.line("Brisanje odbijeno: ${r.reason}")
+                say(r.reason)
+            }
             is ClearResult.Done -> {
                 _state.update { it.copy(codes = r.after, freeze = null) }
                 val left = r.after.stored
@@ -251,12 +284,16 @@ class Controller(private val context: Context) {
                         s,
                         sensors = { _state.value.let { st -> s.sensors.filter { it.key in st.chosen } } },
                         onSample = ::onSample,
-                        onEvent = ::onEvent,
+                        onMiss = { sensor, raw -> record { it.miss(sensor, raw) } },
+                        onEvent = { onEvent(it) },
                         onCodes = { c -> _state.update { it.copy(codes = c) } },
                         checkCodes = { writer != null },
                     ).run()
-                } catch (e: IOException) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
                     if (!isActive) break
+                    log.error("tokom praćenja", e)
                     onEvent("Veza prekinuta: ${e.message}")
                     reconnect()
                 }
@@ -274,7 +311,12 @@ class Controller(private val context: Context) {
                 open(_state.value.demo)
                 onEvent("Veza ponovo uspostavljena")
                 return
-            } catch (_: IOException) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                log.error("pri ponovnom povezivanju", e)
+                onEvent("Ponovno povezivanje nije uspelo: ${e.message}", mark = false)
                 waitMs = (waitMs * 2).coerceAtMost(10_000)
             }
         }
@@ -291,7 +333,7 @@ class Controller(private val context: Context) {
     }
 
     private fun onSample(s: Sensor, v: Double, raw: String) {
-        writer?.sample(s, v, raw)
+        record { it.sample(s, v, raw) }
         val t = now()
         synchronized(history) {
             val q = history.getOrPut(s.key) { ArrayDeque() }
@@ -314,11 +356,23 @@ class Controller(private val context: Context) {
         _state.update { it.copy(rate = sampleTimes.size * 1000.0 / span, rows = writer?.rows ?: 0) }
     }
 
-    private fun onEvent(text: String) {
-        writer?.event(text)
+    /** A full phone must not look like a broken link: recording stops, following goes on. */
+    private fun record(write: (LogWriter) -> Unit) {
+        val w = writer ?: return
+        try {
+            write(w)
+        } catch (e: IOException) {
+            log.error("pri upisu u ${w.file.name}", e)
+            endRecording(w, "Snimanje je prekinuto, log ne može da se upiše (pun telefon?). Ranije snimljeno je u ${w.file.name}.")
+        }
+    }
+
+    private fun onEvent(text: String, mark: Boolean = true) {
+        log.line("Događaj: $text")
+        record { it.event(text) }
         if (text.startsWith("NOVA GREŠKA")) say(text)
         // Bookkeeping events go to the log only; a red line on the chart means something happened.
-        if (text.startsWith("Početno stanje") || text.startsWith("Freeze frame")) return
+        if (!mark || text.startsWith("Početno stanje") || text.startsWith("Freeze frame")) return
         synchronized(history) { marks.addLast(Mark(now(), text)) }
     }
 
@@ -347,6 +401,7 @@ class Controller(private val context: Context) {
                 ),
             )
         } catch (e: IOException) {
+            log.error("pri otvaranju loga", e)
             say("Log ne može da se otvori: ${e.message}")
             return
         }
@@ -359,14 +414,25 @@ class Controller(private val context: Context) {
     }
 
     fun stopRecording() {
+        record { it.event("Kraj snimanja") }
         val w = writer ?: return
-        w.event("Kraj snimanja")
+        endRecording(w, "Sačuvano: ${w.file.name}")
+    }
+
+    private fun endRecording(w: LogWriter, message: String) {
+        var text = message
         writer = null
-        w.close()
+        try {
+            w.close()
+        } catch (e: IOException) {
+            log.error("pri zatvaranju ${w.file.name}", e)
+            if (text.startsWith("Sačuvano")) text = "Kraj loga ${w.file.name} možda nije sačuvan: ${e.message}"
+        }
+        log.line(text)
         _state.update { it.copy(recording = null) }
         context.stopService(Intent(context, RecordingService::class.java))
         refreshFiles()
-        say("Sačuvano: ${w.file.name}")
+        say(text)
     }
 
     // ---------- files ----------
@@ -379,6 +445,17 @@ class Controller(private val context: Context) {
     private fun refreshFiles() {
         val list = logDir.listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
         _state.update { it.copy(files = list) }
+    }
+
+    /** A copy to share, made fresh each time. Null when it could not be made. */
+    fun exportDiary(): File? = try {
+        val dir = File(context.cacheDir, "share").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
+        val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+        File(dir, "dnevnik-$stamp.txt").also { log.exportTo(it) }
+    } catch (e: IOException) {
+        say("Dnevnik ne može da se pripremi: ${e.message}")
+        null
     }
 
     fun delete(f: File) {

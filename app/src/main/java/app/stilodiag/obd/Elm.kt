@@ -19,6 +19,12 @@ class ElmReply(val command: String, val raw: String, val elapsedMs: Long, val ti
     val messages: List<IntArray> = ElmParser.parse(raw)
     val oneLine: String = raw.trim().replace(Regex("[\r\n]+"), " | ")
 
+    /** False when there is something worth explaining later: timeout, no data, or a refusal by the ECU. */
+    val ok: Boolean
+        get() = !timedOut &&
+            if (command.startsWith("AT")) !oneLine.contains('?')
+            else messages.isNotEmpty() && messages.all { it[0] != 0x7F }
+
     /** Data bytes of the first positive answer that starts with [prefix]. */
     fun data(vararg prefix: Int): IntArray? = messages
         .firstOrNull { m -> m.size > prefix.size && prefix.indices.all { m[it] == prefix[it] } }
@@ -55,7 +61,11 @@ object ElmParser {
     private fun bytes(s: String) = IntArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16) }
 }
 
-class Elm(private val link: Link) {
+class Elm(
+    private val link: Link,
+    /** Every exchange as text, and whether it went well. */
+    private val onLine: (text: String, ok: Boolean) -> Unit = { _, _ -> },
+) {
     private val mutex = Mutex()
     private val transcript = ArrayDeque<String>()
 
@@ -71,12 +81,22 @@ class Elm(private val link: Link) {
 
     fun close() = link.close()
 
-    private fun log(line: String) = synchronized(transcript) {
-        transcript.addLast("${LocalTime.now().format(clock)}  $line")
-        while (transcript.size > 2000) transcript.removeFirst()
+    private fun log(line: String, ok: Boolean) {
+        synchronized(transcript) {
+            transcript.addLast("${LocalTime.now().format(clock)}  $line")
+            while (transcript.size > 2000) transcript.removeFirst()
+        }
+        onLine(line, ok)
     }
 
-    private fun exchange(command: String, timeoutMs: Int): ElmReply {
+    private fun exchange(command: String, timeoutMs: Int): ElmReply = try {
+        exchangeOrThrow(command, timeoutMs)
+    } catch (e: IOException) {
+        log("> ${command.padEnd(8)} ! ${e.message}", false)
+        throw e
+    }
+
+    private fun exchangeOrThrow(command: String, timeoutMs: Int): ElmReply {
         val start = System.nanoTime()
         fun ms() = (System.nanoTime() - start) / 1_000_000
         link.write("$command\r".toByteArray(Charsets.US_ASCII))
@@ -98,7 +118,7 @@ class Elm(private val link: Link) {
             text = text.trimStart().drop(command.length)
 
         val reply = ElmReply(command, text, ms(), timedOut)
-        log("> ${command.padEnd(8)} < ${reply.oneLine}  [${reply.elapsedMs} ms${if (timedOut) ", TIMEOUT" else ""}]")
+        log("> ${command.padEnd(8)} < ${reply.oneLine}  [${reply.elapsedMs} ms${if (timedOut) ", TIMEOUT" else ""}]", reply.ok)
         if (timedOut) resync()
         return reply
     }
@@ -108,7 +128,7 @@ class Elm(private val link: Link) {
      * So wait for the overdue '>' prompt, then for silence, before going on.
      */
     private fun resync() {
-        log("(resync)")
+        log("(resync)", false)
         // A space interrupts a running request. A bare CR would make an idle ELM327 repeat its last command.
         link.write(" ".toByteArray())
         var promptSeen = false

@@ -1,5 +1,6 @@
 package app.stilodiag
 
+import app.stilodiag.data.AppLog
 import app.stilodiag.data.LogWriter
 import app.stilodiag.obd.*
 import kotlinx.coroutines.*
@@ -104,10 +105,12 @@ class ObdTest {
         var slow = false
         val s = ObdSession.open(Elm(DemoLink(replyMs = 1, glitch = { if (slow && it == "0105") 3500 else 0 })))
         slow = true
-        assertNull(s.read(Sensors.of(0x05)!!))
+        val late = s.read(Sensors.of(0x05)!!)
+        assertNull(late.value)
+        assertEquals("TIMEOUT", late.raw)
         slow = false
-        assertEquals(22.0, s.read(Sensors.of(0x0F)!!)!!.first, 0.0)
-        assertEquals(80.0, s.read(Sensors.of(0x05)!!)!!.first, 0.0)
+        assertEquals(22.0, s.read(Sensors.of(0x0F)!!).value!!, 0.0)
+        assertEquals(80.0, s.read(Sensors.of(0x05)!!).value!!, 0.0)
     }
 
     @Test fun deadAndDroppedAdapterThrow() = runBlocking {
@@ -129,7 +132,7 @@ class ObdTest {
         val stopped = DemoLink(replyMs = 1, faultReturnsMs = 0, engineRunning = { false })
         val s = ObdSession.open(Elm(stopped))
         assertTrue(s.clearCodes(0) is ClearResult.Done)
-        val m = Monitor(s, { s.sensors }, { _, _, _ -> samples++ }, { events += it }, {}, { true }, codesEveryMs = 200)
+        val m = Monitor(s, { s.sensors }, { _, _, _ -> samples++ }, { _, _ -> }, { events += it }, {}, { true }, codesEveryMs = 200)
         withTimeoutOrNull(20_000) {
             val j = launch(Dispatchers.IO) { m.run() }
             while (events.none { it.startsWith("Freeze frame: P0046") }) delay(50)
@@ -141,17 +144,63 @@ class ObdTest {
         assertTrue(samples > 50)
     }
 
+    @Test fun failedConnectionLeavesItsExchangeInTheDiary() = runBlocking {
+        val lines = mutableListOf<Pair<String, Boolean>>()
+        val dead = object : Link {
+            var reply: String? = null
+            override fun read(timeoutMs: Int) = reply?.toByteArray().also { reply = null }
+            override fun write(bytes: ByteArray) {
+                reply = (if (String(bytes) == "0100\r") "UNABLE TO CONNECT" else "ELM327 v1.5") + "\r\r>"
+            }
+            override fun close() {}
+        }
+        try {
+            ObdSession.open(Elm(dead, { t, ok -> lines += t to ok }))
+            fail()
+        } catch (e: IOException) {
+            assertTrue(e.message!!.contains("UNABLE TO CONNECT"))
+        }
+        assertEquals(6, lines.count { it.first.contains("> 0100") && it.first.contains("UNABLE TO CONNECT") && !it.second })
+        assertTrue(lines.any { it.first.contains("> ATZ") && it.second })
+    }
+
+    @Test fun replyKnowsWhetherItWentWell() {
+        assertTrue(ElmReply("ATRV", "12.3V", 1, false).ok)
+        assertTrue(ElmReply("010C", "410C0D48", 1, false).ok)
+        assertFalse(ElmReply("010C", "NO DATA", 1, false).ok)
+        assertFalse(ElmReply("010C", "410C0D48", 1, true).ok)
+        assertFalse(ElmReply("04", "7F0422", 1, false).ok)
+        assertFalse(ElmReply("ATXX", "?", 1, false).ok)
+    }
+
+    @Test fun diaryRotatesAndNeverThrows() {
+        val dir = java.nio.file.Files.createTempDirectory("diary").toFile()
+        val log = AppLog(dir, maxBytes = 500)
+        repeat(50) { log.line("red $it") }
+        log.error("proba", IllegalStateException("razlog"))
+        val out = File(dir, "izvoz.txt")
+        log.exportTo(out)
+        val text = out.readText()
+        assertTrue(text.contains("razlog") && text.contains("ObdTest"))
+        assertTrue(text.indexOf("red 48") < text.indexOf("red 49"))
+        assertFalse(text.contains("red 0\n"))
+        val blocked = File(dir, "fajl").apply { writeText("x") }
+        AppLog(blocked).line("folder ne može da se napravi")
+    }
+
     @Test fun logFormat() {
         val f = File.createTempFile("log", ".csv")
         val w = LogWriter(f, listOf("app" to "x\ny"))
         w.sample(Sensors.of(0x0C)!!, 850.0, "0D48")
         w.event("a, \"b\"")
+        w.miss(Sensors.of(0x0B)!!, "NO DATA")
         w.close()
         w.event("after close is ignored")
         val lines = f.readLines()
         assertEquals("# app: x y", lines[0])
         assertTrue(lines[2], lines[2].endsWith(",data,0C,Obrtaji,850.000,o/min,0D48"))
         assertTrue(lines[3], lines[3].endsWith(",event,,\"a, \"\"b\"\"\",,,"))
-        assertEquals(4, lines.size)
+        assertTrue(lines[4], lines[4].endsWith(",miss,0B,Pritisak usisa (MAP),,kPa,NO DATA"))
+        assertEquals(5, lines.size)
     }
 }

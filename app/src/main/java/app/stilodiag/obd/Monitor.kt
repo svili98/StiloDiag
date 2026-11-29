@@ -9,6 +9,7 @@ class Monitor(
     private val session: ObdSession,
     private val sensors: () -> List<Sensor>,
     private val onSample: (Sensor, Double, String) -> Unit,
+    private val onMiss: (Sensor, String) -> Unit,
     private val onEvent: (String) -> Unit,
     private val onCodes: (Codes) -> Unit,
     private val checkCodes: () -> Boolean,
@@ -36,12 +37,14 @@ class Monitor(
             var asked = 0
             var answered = 0
             for (s in round) {
-                val v = session.read(s)
+                val r = session.read(s)
                 if (s.pid >= 0) {
                     asked++
-                    if (v != null) answered++
+                    if (r.value != null) answered++
                 }
-                if (v != null) onSample(s, v.first, v.second)
+                // Once the ECU is known to be silent, one event says it all.
+                if (r.value != null) onSample(s, r.value, r.raw)
+                else if (deadRounds < 3) onMiss(s, r.raw)
             }
             // Adapter voltage keeps answering with the ignition off, so it does not count here.
             if (asked > 0) {

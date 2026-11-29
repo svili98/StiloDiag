@@ -13,6 +13,9 @@ data class Codes(
 
 data class FreezeFrame(val code: String?, val values: List<Pair<String, String>>, val note: String? = null)
 
+/** [value] is null when there was no usable answer; [raw] then says what came instead. */
+class Reading(val value: Double?, val raw: String)
+
 sealed interface ClearResult {
     data class Done(val after: Codes) : ClearResult
     data class Refused(val reason: String) : ClearResult
@@ -32,16 +35,19 @@ class ObdSession private constructor(
         Sensors.all.filter { it.pid in supported } +
             (if (parseVolts(voltage) != null) listOf(Sensors.adapterVoltage) else emptyList())
 
-    /** Returns value and raw text, or null when there was no usable answer. */
-    suspend fun read(s: Sensor): Pair<Double, String>? {
+    suspend fun read(s: Sensor): Reading {
         if (s.pid < 0) {
             val r = elm.send("ATRV", 2000)
-            return parseVolts(r.oneLine)?.let { it to r.oneLine }
+            return Reading(parseVolts(r.oneLine), r.explain())
         }
-        val d = elm.send("01%02X".format(s.pid), 2500).data(0x41, s.pid) ?: return null
-        if (d.size < s.bytes) return null
-        return s.decode(d) to d.joinToString("") { "%02X".format(it) }
+        val r = elm.send("01%02X".format(s.pid), 2500)
+        val d = r.data(0x41, s.pid)
+        if (d == null || d.size < s.bytes) return Reading(null, r.explain())
+        return Reading(s.decode(d), d.joinToString("") { "%02X".format(it) })
     }
+
+    private fun ElmReply.explain() =
+        listOf(oneLine, if (timedOut) "TIMEOUT" else "").filter { it.isNotEmpty() }.joinToString(" ")
 
     suspend fun readCodes() = Codes(readCodeList("03", 0x43), readCodeList("07", 0x47))
 
@@ -69,7 +75,7 @@ class ObdSession private constructor(
     suspend fun clearCodes(settleMs: Long = 1500): ClearResult {
         Sensors.of(0x0C)?.takeIf { 0x0C in supported }?.let { rpm ->
             val v = read(rpm)
-            if (v != null && v.first > 0) return ClearResult.Refused("Motor radi. Ugasi motor, ostavi kontakt uključen.")
+            if (v.value != null && v.value > 0) return ClearResult.Refused("Motor radi. Ugasi motor, ostavi kontakt uključen.")
         }
         val r = elm.sendClearCodes()
         if (r.messages.none { it.isNotEmpty() && it[0] == 0x44 })
