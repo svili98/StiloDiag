@@ -1,5 +1,6 @@
 package app.stilodiag.obd
 
+import app.stilodiag.tr
 import java.util.Locale
 import kotlin.math.abs
 
@@ -14,14 +15,22 @@ enum class Rate { High, Medium, Low }
 class Sensor(
     val pid: Int,
     val key: String,
-    val name: String,
+    /** Key of the name, see [title]. */
+    val label: String,
     val unit: String,
     val bytes: Int,
     val rate: Rate,
     val maskBit: Int = -1,
     val pairKey: String? = null,
+    /** "zadato" or "stvarno" for the two halves of a pair. */
+    val role: String = "",
+    private val arg: String = "",
     private val decode: (IntArray) -> Double,
 ) {
+    /** Name without the role. */
+    val title: String get() = if (arg.isEmpty()) tr(label) else tr(label, arg)
+    val name: String get() = if (role.isEmpty()) title else "$title, ${tr(role)}"
+
     /** Null when the answer is too short or says that this value does not exist. */
     fun value(d: IntArray): Double? = when {
         d.size < bytes -> null
@@ -55,8 +64,8 @@ object Sensors {
         val p = "%02X".format(pid)
         fun at(o: Int): (IntArray) -> Double = { (if (width == 2) w(it, o) else it[o]) * scale }
         return listOf(
-            Sensor(pid, "$p.${keys.first}", "$name, zadato", unit, offsets.first + width, rate, bits.first, decode = at(offsets.first)),
-            Sensor(pid, "$p.${keys.second}", "$name, stvarno", unit, offsets.second + width, rate, bits.second, "$p.${keys.first}", at(offsets.second)),
+            Sensor(pid, "$p.${keys.first}", name, unit, offsets.first + width, rate, bits.first, role = "zadato", decode = at(offsets.first)),
+            Sensor(pid, "$p.${keys.second}", name, unit, offsets.second + width, rate, bits.second, "$p.${keys.first}", "stvarno", decode = at(offsets.second)),
         )
     }
 
@@ -107,7 +116,7 @@ object Sensors {
         add(masked(0x6F, "a", "Pritisak na ulazu kompresora", "kPa", Rate.Medium, 0, 2) { it[1].toDouble() })
         add(masked(0x73, "a", "Pritisak izduva", "kPa", Rate.Medium, 0, 3) { w(it, 1) * 0.01 })
         add(masked(0x74, "a", "Obrtaji turbine", "o/min", Rate.Medium, 0, 3) { w(it, 1) * 10.0 })
-        for (i in 0..3) add(one(0x06 + i, "Korekcija goriva ${i + 1}", "%", Rate.Medium) { it[0] * 100 / 128.0 - 100 })
+        for (i in 0..3) add(Sensor(0x06 + i, "%02X".format(0x06 + i), "Korekcija goriva %s", "%", 1, Rate.Medium, arg = "${i + 1}") { it[0] * 100 / 128.0 - 100 })
         add(two(0x44, "Zadata lambda", "", Rate.Medium) { w(it) / 32768.0 })
         // Slow by nature.
         add(one(0x05, "Temperatura motora", "°C", Rate.Low, ::temp))
@@ -143,8 +152,8 @@ object Sensors {
     val fiatSoftware = listOf("1037371889")
     private fun kelvin(d: IntArray, word: Int) = w(d, word * 2) / 10.0 - 273.15
     val fiat: List<Sensor> = listOf(
-        Sensor(BLOCK + 0xA1, "A1.z", "Pritisak turbine (Fiat), zadato", "kPa", 20, Rate.High) { w(it, 6) / 10.0 },
-        Sensor(BLOCK + 0xA1, "A1.s", "Pritisak turbine (Fiat), stvarno", "kPa", 20, Rate.High, pairKey = "A1.z") { w(it, 8) / 10.0 },
+        Sensor(BLOCK + 0xA1, "A1.z", "Pritisak turbine (Fiat)", "kPa", 20, Rate.High, role = "zadato") { w(it, 6) / 10.0 },
+        Sensor(BLOCK + 0xA1, "A1.s", "Pritisak turbine (Fiat)", "kPa", 20, Rate.High, pairKey = "A1.z", role = "stvarno") { w(it, 8) / 10.0 },
         Sensor(BLOCK + 0xA1, "A1.d", "Solenoid turbine, rad (Fiat)", "%", 20, Rate.High) { w(it, 10) / 100.0 },
         Sensor(BLOCK + 0xA1, "A1.c", "Temperatura motora (Fiat)", "°C", 20, Rate.Low) { kelvin(it, 8) },
         Sensor(BLOCK + 0xA1, "A1.i", "Temperatura usisa (Fiat)", "°C", 20, Rate.Low) { kelvin(it, 7) },
@@ -165,7 +174,7 @@ object Sensors {
     fun of(pid: Int): Sensor? = byPid[pid]?.first()
 
     /** Values not in the table are still followed and logged as raw bytes, so nothing the ECU gives is lost. */
-    private fun raw(pid: Int) = Sensor(pid, "%02X".format(pid), "PID %02X (sirovo)".format(pid), "", 1, Rate.Low) { d ->
+    private fun raw(pid: Int) = Sensor(pid, "%02X".format(pid), "PID %s (sirovo)", "", 1, Rate.Low, arg = "%02X".format(pid)) { d ->
         d.take(4).fold(0.0) { acc, b -> acc * 256 + b }
     }
 
@@ -185,23 +194,23 @@ object Sensors {
         "A1.z", "A1.s", "A1.d", "70.z", "70.s", "71.z", "71.s", "72.z", "72.s", "BOOST", "0B", "87.a", "0C", "04", "49", "10", "0D", "42", "ATRV", "05", "33",
     )
 
-    fun name(pid: Int) = of(pid)?.name?.substringBefore(", zadato") ?: when (pid) {
-        0x01 -> "Status i broj grešaka"
-        0x03 -> "Status goriva"
-        0x13 -> "Lambda sonde"
-        0x1C -> "OBD standard"
-        0x41 -> "Status provera u ovoj vožnji"
-        else -> "(nije u tabeli)"
+    fun name(pid: Int) = of(pid)?.title ?: when (pid) {
+        0x01 -> tr("Status i broj grešaka")
+        0x03 -> tr("Status goriva")
+        0x13 -> tr("Lambda sonde")
+        0x1C -> tr("OBD standard")
+        0x41 -> tr("Status provera u ovoj vožnji")
+        else -> tr("(nije u tabeli)")
     }
 
     fun describe(pid: Int, d: IntArray): String {
         val known = byPid[pid].orEmpty().mapNotNull { s -> s.value(d)?.let { s to it } }
-        val raw = "sirovo " + d.joinToString("") { "%02X".format(it) }
+        val raw = tr("sirovo") + " " + d.joinToString("") { "%02X".format(it) }
         return when {
             known.size == 1 && byPid[pid]!!.size == 1 -> "${format(known[0].second)} ${known[0].first.unit}"
             known.isNotEmpty() -> known.joinToString { "${it.first.name}: ${format(it.second)} ${it.first.unit}" } + " ($raw)"
             pid == 0x01 && d.isNotEmpty() ->
-                "lampica ${if (d[0] and 0x80 != 0) "UKLJUČENA" else "isključena"}, grešaka: ${d[0] and 0x7F}"
+                tr("lampica %s, grešaka: %s", if (d[0] and 0x80 != 0) tr("UKLJUČENA") else tr("isključena"), d[0] and 0x7F)
             else -> raw
         }
     }

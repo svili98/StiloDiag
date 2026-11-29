@@ -1,5 +1,6 @@
 package app.stilodiag.obd
 
+import app.stilodiag.tr
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
@@ -87,6 +88,31 @@ class Elm(
     /** KWP2000 service 21: reads one manufacturer data block. Reading only; nothing else of KWP2000 can be sent. */
     suspend fun readLocalId(id: Int): ElmReply = mutex.withLock { exchange("21%02X".format(id and 0xFF), 2500) }
 
+    /** KWP2000 service 1A: ECU identification; 90 is the VIN. */
+    suspend fun readIdentification(id: Int): ElmReply {
+        require(id in 0x80..0x9F)
+        return mutex.withLock { exchange("1A%02X".format(id), 2500) }
+    }
+
+    /** KWP2000 service 18: the ECU's own fault list with status bytes. Reads only. */
+    suspend fun readFaultsByStatus(kind: Int): ElmReply {
+        require(kind in 0..3)
+        return mutex.withLock { exchange("18%02XFF00".format(kind), 4000) }
+    }
+
+    /** KWP2000 service 17: status and surroundings of one fault. Reads only. */
+    suspend fun readFaultStatus(high: Int, low: Int): ElmReply =
+        mutex.withLock { exchange("17%02X%02X".format(high and 0xFF, low and 0xFF), 4000) }
+
+    /**
+     * KWP2000 service 23: reads a few bytes of program memory. Never unlocks anything; a protected ECU says no.
+     * Limited to the flash area, as reading hardware registers could have side effects.
+     */
+    suspend fun readMemory(address: Int, length: Int): ElmReply {
+        require(address in 0x080000..0x0FFFF0 && length in 1..16)
+        return mutex.withLock { exchange("23%06X%02X".format(address, length), 4000) }
+    }
+
     /** One manufacturer block between normal OBD requests; the header is switched there and back as one step. */
     suspend fun readBlock(address: Int, id: Int): ElmReply = mutex.withLock {
         exchange("ATSH81%02XF1".format(address and 0xFF), 2000)
@@ -137,7 +163,9 @@ class Elm(
             text = text.trimStart().drop(command.length)
 
         val reply = ElmReply(command, text, ms(), timedOut)
-        log("> ${command.padEnd(8)} < ${reply.oneLine}  [${reply.elapsedMs} ms${if (timedOut) ", TIMEOUT" else ""}]", reply.ok)
+        // The VIN is personal, so it does not go into transcripts and the diary, only where the user asked for it.
+        val shown = if (command in vinCommands && reply.messages.any { it.size > 4 }) "[VIN]" else reply.oneLine
+        log("> ${command.padEnd(8)} < $shown  [${reply.elapsedMs} ms${if (timedOut) ", TIMEOUT" else ""}]", reply.ok)
         if (timedOut) resync()
         return reply
     }
@@ -155,7 +183,7 @@ class Elm(
         link.write("ATI\r".toByteArray())
         if (promptThenQuiet(6000)) return
         // Continuing would risk matching answers to the wrong question.
-        throw IOException("Adapter je prestao da odgovara.")
+        throw IOException(tr("Adapter je prestao da odgovara."))
     }
 
     private fun promptThenQuiet(timeoutMs: Int): Boolean {
@@ -175,6 +203,8 @@ class Elm(
 
     companion object {
 
+        private val vinCommands = setOf("0902", "1A90")
+
         /** "ZFA" and the 14 characters after it, as hex: a Fiat VIN. Manufacturer blocks may contain it. */
         private val vin = Regex("5A ?46 ?41(?: ?[0-9A-F]{2}){14}", RegexOption.IGNORE_CASE)
         fun maskVin(s: String) = vin.replace(s, "[VIN]")
@@ -183,7 +213,7 @@ class Elm(
 
         /** Adapter setup and read-only OBD services. Mode 04, 08 and all others are refused. */
         private val readOnly = Regex(
-            "^AT(Z|I|RV|DP|DPN|PC|E0|L0|S0|AL|H[01]|SP[0-9A]|AT[012])$|^(01|02|09)[0-9A-F]{2,5}$|^(03|07)$"
+            "^AT(Z|I|RV|DP|DPN|PC|E0|L0|S0|AL|H[01]|SP[0-9A]|AT[012])$|^(01|02|05|06|09)[0-9A-F]{2,5}$|^(03|07)$"
         )
     }
 }

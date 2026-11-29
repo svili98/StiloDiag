@@ -1,6 +1,7 @@
-# StiloDiag
+# VehicleDiag
 
-Android aplikacija (Kotlin, Compose) za WiFi ELM327. Prvi cilj: P0046 na Fiat Stilo 1.9 JTD 115 KS.
+Android aplikacija (Kotlin, Compose) za WiFi ELM327. Srpski i engleski, više vozila. Prvi cilj: P0046 na Fiat Stilo 1.9 JTD 115 KS.
+(English: an Android OBD-II app for WiFi ELM327 adapters, in Serbian and English, for several vehicles.)
 Podaci daju tragove; uzrok se potvrđuje fizičkim merenjem.
 
 - **Veza**: povezivanje, demo bez auta, izveštaj o tome šta ECU podržava
@@ -9,7 +10,11 @@ Podaci daju tragove; uzrok se potvrđuje fizičkim merenjem.
 - **Logovi**: deljenje i čuvanje na telefon
 
 Jedina komanda koja nešto menja u autu je OBD Mode 04 (brisanje grešaka). Sve ostale
-su ograničene na čitanje u `Elm.kt`. VIN se ne traži.
+su ograničene na čitanje u `Elm.kt`. Ništa se ne otključava. VIN se čita samo uz „Pročitaj sve iz ECU-a“ i ne ide u dnevnik.
+
+## Vozila
+
+Vozilo se očita jednom (`Vehicle.kt`) i posle se koristi zapamćeno, uz proveru da je to isto vozilo. Ponovno čitanje je ručno, uz potvrdu.
 
 ## Veza
 
@@ -20,8 +25,8 @@ koristi svoju podrazumevanu mrežu. Na Androidu 10+ aplikacija može sama da zat
 ## Parametri
 
 Prati se sve što ECU daje: tabela u `Sensors.kt`, a nepoznati PID-ovi kao sirovi bajtovi. Najvažniji se čitaju u svakom krugu.
-„Ispitaj Fiat podatke“ čita KWP2000 blokove (servis 21) radi otkrivanja zadatog pritiska i položaja aktuatora. Samo čitanje,
-bez otvaranja dijagnostičke sesije; VIN se u zapisu prikriva.
+„Pročitaj sve iz ECU-a“ čuva ceo OBD i KWP2000 identifikaciju (1A), listu grešaka (18, 17) i blokove (21). Samo čitanje,
+bez otvaranja dijagnostičke sesije. Memorija (23) se samo proba, bez otključavanja i sa ugašenim motorom.
 
 Na ECU-u čiji su blokovi poznati (softver 1037371889, Stilo 1.9 JTD 115) blok A1 daje zadati i stvarni pritisak i rad solenoida.
 Koristi se samo ako se pri povezivanju slaže sa standardnim OBD vrednostima.

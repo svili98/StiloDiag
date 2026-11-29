@@ -43,7 +43,7 @@ private val dark = darkColorScheme(
 )
 
 @Composable
-fun StiloTheme(content: @Composable () -> Unit) {
+fun VehicleTheme(content: @Composable () -> Unit) {
     val isDark = isSystemInDarkTheme()
     androidx.compose.runtime.CompositionLocalProvider(LocalChartColors provides if (isDark) darkChart else lightChart) {
         MaterialTheme(colorScheme = if (isDark) dark else light, content = content)

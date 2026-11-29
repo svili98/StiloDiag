@@ -1,4 +1,4 @@
 <resources>
     <color name="icon_bg">#184F95</color>
-    <style name="Theme.StiloDiag" parent="android:Theme.Material.NoActionBar" />
+    <style name="Theme.VehicleDiag" parent="android:Theme.Material.NoActionBar" />
 </resources>

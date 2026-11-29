@@ -12,6 +12,8 @@ import androidx.core.content.edit
 import app.stilodiag.data.AdapterNetwork
 import app.stilodiag.data.AppLog
 import app.stilodiag.data.LogWriter
+import app.stilodiag.data.Vehicle
+import app.stilodiag.data.VehicleStore
 import app.stilodiag.obd.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,7 +39,7 @@ class Mark(val t: Long, val text: String, val kind: MarkKind)
 data class AppState(
     val conn: ConnState = ConnState.Off,
     val demo: Boolean = false,
-    val status: String = "Nije povezano",
+    val status: String = tr("Nije povezano"),
     /** True when [status] explains a failure, not just the current state. */
     val failed: Boolean = false,
     /** Clearing waits for the user to confirm this situation (engine running, car moving). */
@@ -52,8 +54,12 @@ data class AppState(
     val voltage: String = "",
     val protocol: String = "",
     val sensors: List<Sensor> = emptyList(),
-    /** Sensors the user does not want to follow. Everything the ECU offers is followed by default. */
-    val hidden: Set<String> = emptySet(),
+    val vehicles: List<Vehicle> = emptyList(),
+    val vehicle: Vehicle? = null,
+    /** The connected car does not look like [vehicle]; the user has to decide. */
+    val mismatch: String? = null,
+    /** "", "sr" or "en"; empty follows the phone. */
+    val language: String = "",
     val codes: Codes? = null,
     val freeze: FreezeFrame? = null,
     /** Text of a running one-off job (reading codes, report...), null when idle. */
@@ -69,6 +75,7 @@ data class AppState(
     val message: String? = null,
     val files: List<File> = emptyList(),
 ) {
+    val hidden: Set<String> get() = vehicle?.hidden ?: emptySet()
     val followed: List<Sensor> get() = sensors.filter { it.key !in hidden }
 }
 
@@ -87,9 +94,11 @@ class Controller(private val context: Context, private val log: AppLog) {
     private val logDir = File(context.filesDir, "logs").apply { mkdirs() }
 
     private val _state = MutableStateFlow(
-        AppState(hidden = prefs.getStringSet("hidden", null)?.toSet() ?: emptySet())
+        AppState(language = prefs.getString("language", "")!!)
     )
     val state: StateFlow<AppState> = _state.asStateFlow()
+
+    private val store = VehicleStore(File(context.filesDir, "vehicles"))
 
     private val _chart = MutableStateFlow(ChartData())
     val chart: StateFlow<ChartData> = _chart.asStateFlow()
@@ -122,17 +131,10 @@ class Controller(private val context: Context, private val log: AppLog) {
     var alwaysViaApp: Boolean
         get() = prefs.getBoolean("viaApp", true)
         set(v) = prefs.edit { putBoolean("viaApp", v) }
-    /** Try every protocol, for a different car; otherwise only the known one and K-line. */
-    var searchAll: Boolean
-        get() = prefs.getBoolean("searchAll", false)
-        set(v) = prefs.edit { putBoolean("searchAll", v) }
     /** Manufacturer blocks (commanded boost, solenoid duty) on ECUs where they are known. */
     var fiatBlocks: Boolean
         get() = prefs.getBoolean("fiat", true)
         set(v) = prefs.edit { putBoolean("fiat", v) }
-    private var lastProtocol: String?
-        get() = prefs.getString("protocol", null)?.takeIf { it.length == 1 && it[0] in "123456789A" }
-        set(v) = prefs.edit { putString("protocol", v) }
     private var lastHost: String?
         get() = prefs.getString("lastHost", null)
         set(v) = prefs.edit { putString("lastHost", v) }
@@ -148,9 +150,78 @@ class Controller(private val context: Context, private val log: AppLog) {
     private var monitorJob: Job? = null
 
     init {
+        loadVehicles()
         refreshFiles()
         watchInternet()
     }
+
+    // ---------- vehicles ----------
+
+    private fun loadVehicles() {
+        if (store.all().isEmpty()) {
+            // First start, or an update from a version that knew one car only.
+            val protocol = prefs.getString("protocol", null)?.firstOrNull()?.takeIf { it in "123456789A" }
+            saveVehicle(Vehicle("v1", tr("Vozilo 1"), protocol, hidden = prefs.getStringSet("hidden", null)?.toSet() ?: emptySet()))
+        }
+        showVehicles()
+    }
+
+    private fun showVehicles() {
+        val list = store.all()
+        val id = prefs.getString("vehicle", null)
+        _state.update { it.copy(vehicles = list, vehicle = list.firstOrNull { v -> v.id == id } ?: list.firstOrNull()) }
+    }
+
+    private fun saveVehicle(v: Vehicle) {
+        try {
+            store.save(v)
+        } catch (e: IOException) {
+            log.error("pri čuvanju vozila", e)
+            say(tr("Podaci o vozilu ne mogu da se sačuvaju: %s", e.message))
+        }
+    }
+
+    /** Changes the current vehicle and remembers it. */
+    private fun updateVehicle(change: (Vehicle) -> Vehicle) {
+        val v = _state.value.vehicle ?: return
+        val changed = change(v)
+        if (changed == v) return
+        saveVehicle(changed)
+        _state.update { st -> st.copy(vehicle = changed, vehicles = st.vehicles.map { if (it.id == changed.id) changed else it }) }
+    }
+
+    fun selectVehicle(id: String) {
+        if (_state.value.conn != ConnState.Off) return
+        prefs.edit { putString("vehicle", id) }
+        showVehicles()
+    }
+
+    fun addVehicle(name: String) {
+        if (_state.value.conn != ConnState.Off || name.isBlank()) return
+        val v = Vehicle(store.nextId(), name.trim())
+        saveVehicle(v)
+        selectVehicle(v.id)
+    }
+
+    fun renameVehicle(name: String) {
+        if (name.isNotBlank()) updateVehicle { it.copy(name = name.trim()) }
+    }
+
+    /** Its logs stay. */
+    fun deleteVehicle() {
+        val st = _state.value
+        if (st.conn != ConnState.Off || st.vehicles.size < 2) return
+        st.vehicle?.let { store.delete(it.id) }
+        showVehicles()
+    }
+
+    fun setLanguage(code: String) {
+        prefs.edit { putString("language", code) }
+        Lang.set(code)
+        _state.update { it.copy(language = code, status = if (it.conn == ConnState.Off && !it.failed) tr("Nije povezano") else it.status) }
+    }
+
+    fun dismissMismatch() = _state.update { it.copy(mismatch = null) }
 
     private fun watchInternet() {
         val cm = context.getSystemService(ConnectivityManager::class.java)
@@ -175,27 +246,33 @@ class Controller(private val context: Context, private val log: AppLog) {
 
     // ---------- connection ----------
 
-    fun connect(demo: Boolean) {
+    /** [relearn]: read the vehicle again instead of using what is remembered about it. */
+    fun connect(demo: Boolean, relearn: Boolean = false) {
         if (_state.value.conn != ConnState.Off) return
-        _state.update { it.copy(conn = ConnState.Connecting, demo = demo, failed = false, status = "Povezujem…") }
-        log.line("Povezivanje: ${if (demo) "DEMO" else if (manual) "ručno $host:$port" else "automatski"}, internet: ${_state.value.internet}")
+        _state.update { it.copy(conn = ConnState.Connecting, demo = demo, failed = false, mismatch = null, status = tr("Povezujem…")) }
+        log.line("Povezivanje: ${if (demo) "DEMO" else if (manual) "ručno $host:$port" else "automatski"}, ${_state.value.vehicle?.id}${if (relearn) " ponovo" else ""}, internet: ${_state.value.internet}")
         connectJob = scope.launch {
             try {
-                open(demo, prompt = true)
+                open(demo, prompt = true, relearn = relearn)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: VehicleMismatchException) {
+                log.line("Drugo vozilo? ${e.message}")
+                closeLink()
+                releaseNet()
+                _state.update { it.copy(conn = ConnState.Off, failed = false, status = tr("Nije povezano"), mismatch = e.message) }
             } catch (e: Exception) {
                 if (!isActive) return@launch // the user gave up; disconnect() takes care of the rest
                 log.error("pri povezivanju", e)
                 closeLink()
                 releaseNet()
-                _state.update { it.copy(conn = ConnState.Off, failed = true, status = e.message ?: "Povezivanje nije uspelo.") }
+                _state.update { it.copy(conn = ConnState.Off, failed = true, status = e.message ?: tr("Povezivanje nije uspelo.")) }
             }
         }
     }
 
     /** [prompt]: the user pressed Connect. Otherwise this is a reconnect, which must not pester. */
-    private suspend fun open(demo: Boolean, prompt: Boolean) {
+    private suspend fun open(demo: Boolean, prompt: Boolean, relearn: Boolean = false) {
         closeLink()
         val l = if (demo) DemoLink(engineRunning = { _state.value.monitoring }) else openAdapter(prompt)
         link = l
@@ -212,28 +289,59 @@ class Controller(private val context: Context, private val log: AppLog) {
             }
         }
         val s = ObdSession.open(
-            Elm(l, ::onLine), protocols(prompt), fiatBlocks,
-            onProtocol = { if (!demo && it in "123456789A") lastProtocol = it.toString() },
+            Elm(l, ::onLine), protocols(prompt, relearn), fiatBlocks,
+            remembered = if (demo || relearn) null else _state.value.vehicle?.known,
+            reconnecting = !prompt,
+            onProtocol = { p -> if (!demo && p in "123456789A") updateVehicle { it.copy(protocol = p) } },
         ) { msg -> _state.update { it.copy(status = msg) } }
         currentCoroutineContext().ensureActive()
         session = s
         if (net?.viaApp == true) asksLeft = 2
+        if (!demo) remember(s, relearn)
         log.line("Povezano: ${s.adapter}, ${s.protocol}, PID: ${s.supported.joinToString(" ") { "%02X".format(it) }}")
         _state.update {
             it.copy(
-                conn = ConnState.On, failed = false, status = if (demo) "Povezano (DEMO)" else "Povezano",
+                conn = ConnState.On, failed = false, status = if (demo) tr("Povezano (DEMO)") else tr("Povezano"),
                 viaApp = !demo && net?.viaApp == true, canRetryNetwork = false,
                 adapter = s.adapter, voltage = s.voltage, protocol = s.protocol, sensors = s.sensors,
             )
         }
     }
 
-    private fun protocols(prompt: Boolean): String {
-        val known = if (_state.value.demo) null else lastProtocol
+    private fun remember(s: ObdSession, relearn: Boolean) {
+        val before = _state.value.vehicle?.known
+        if (s.fromMemory) {
+            // Small things may have been filled in: another adapter, manufacturer blocks tried for the first time.
+            if (before == null || before.adapter != s.known.adapter || before.blocks != s.known.blocks) updateVehicle { it.copy(known = s.known) }
+            return
+        }
+        updateVehicle { it.copy(known = s.known, learnedAt = stamp()) }
+        if (!relearn || before == null) return
+        val old = Sensors.available(before.supported, before.samples, true, before.blocks == true).map { it.key }.toSet()
+        val new = s.sensors.map { it.key }.toSet()
+        say(
+            if (old == new) tr("Vozilo je ponovo očitano, nema promena.")
+            else tr("Vozilo je ponovo očitano. Novo: %s, nestalo: %s.", (new - old).size, (old - new).size)
+        )
+    }
+
+    private fun stamp() = LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm"))
+
+    /** Reads the current vehicle again; the user has confirmed. */
+    fun relearn() {
+        if (_state.value.monitoring || _state.value.busy != null) return
+        scope.launch {
+            disconnectNow()
+            connect(demo = false, relearn = true)
+        }
+    }
+
+    private fun protocols(prompt: Boolean, relearn: Boolean): String {
+        val known = if (_state.value.demo) null else _state.value.vehicle?.protocol?.toString()
         return when {
             known == null -> ObdSession.SEARCH_ALL
-            !prompt -> "$known" // reconnecting, perhaps while driving: no searching
-            searchAll -> (known + ObdSession.SEARCH_ALL).toList().distinct().joinToString("")
+            !prompt -> known // reconnecting, perhaps while driving: no searching
+            relearn -> (known + ObdSession.SEARCH_ALL).toList().distinct().joinToString("")
             else -> (known + ObdSession.K_LINE).toList().distinct().joinToString("")
         }
     }
@@ -242,7 +350,7 @@ class Controller(private val context: Context, private val log: AppLog) {
         net?.takeIf { !it.lost }?.let { n ->
             find(n)?.let { return it }
             // Keep the network: the adapter may only be restarting, and asking again would bother the user.
-            if (n.viaApp) throw IOException("WiFi adaptera je tu, ali adapter ne odgovara.")
+            if (n.viaApp) throw IOException(tr("WiFi adaptera je tu, ali adapter ne odgovara."))
         }
         releaseNet()
         var homeWifi = false
@@ -251,7 +359,7 @@ class Controller(private val context: Context, private val log: AppLog) {
         val appFirst = canAsk && prompt && alwaysViaApp
         if (appFirst) askForNetwork()?.let { return it }
         // When reconnecting, a WiFi the phone rejoined by itself is the quietest way back.
-        status("Tražim WiFi…")
+        status(tr("Tražim WiFi…"))
         AdapterNetwork.joined(context)?.let { n ->
             net = n
             joined = true
@@ -268,11 +376,11 @@ class Controller(private val context: Context, private val log: AppLog) {
         }
         throw IOException(
             when {
-                appFirst || (canAsk && prompt) -> "WiFi adaptera nije izabran ili nije pronađen. Proveri da je kontakt uključen. " +
-                    "Ako ime mreže ne sadrži „OBD“, upiši ga pod Napredno."
-                !joined -> "Telefon nije povezan na WiFi adaptera."
-                homeWifi -> "Ovo izgleda kao kućni WiFi, jer ima internet. Poveži se na WiFi adaptera."
-                else -> "Adapter nije pronađen na ovom WiFi-ju. Proveri kontakt i da je Car Scanner ugašen."
+                appFirst || (canAsk && prompt) -> tr("WiFi adaptera nije izabran ili nije pronađen. Proveri da je kontakt uključen. ") +
+                    tr("Ako ime mreže ne sadrži „OBD“, upiši ga pod Napredno.")
+                !joined -> tr("Telefon nije povezan na WiFi adaptera.")
+                homeWifi -> tr("Ovo izgleda kao kućni WiFi, jer ima internet. Poveži se na WiFi adaptera.")
+                else -> tr("Adapter nije pronađen na ovom WiFi-ju. Proveri kontakt i da je Car Scanner ugašen.")
             }
         )
     }
@@ -281,19 +389,19 @@ class Controller(private val context: Context, private val log: AppLog) {
     @androidx.annotation.RequiresApi(29)
     private suspend fun askForNetwork(): Link? {
         if (!context.getSystemService(WifiManager::class.java).isWifiEnabled)
-            throw IOException("WiFi na telefonu je isključen. Uključi ga i pokušaj ponovo.")
-        status("Izaberi mrežu adaptera u prozoru koji otvara Android…")
+            throw IOException(tr("WiFi na telefonu je isključen. Uključi ga i pokušaj ponovo."))
+        status(tr("Izaberi mrežu adaptera u prozoru koji otvara Android…"))
         log.line("Tražim od Androida WiFi adaptera (${if (ssid.isEmpty()) "ime sadrži OBD" else "ime zadato"})")
         val n = AdapterNetwork.ask(context, ssid, password) ?: return null
         net = n
         log.line("WiFi dobijen kroz aplikaciju: ${describe(n)}")
         find(n)?.let { return it }
         releaseNet()
-        throw IOException("Povezan si na WiFi, ali na njemu nema ELM327 adaptera. Ako znaš adresu, upiši je pod Napredno.")
+        throw IOException(tr("Povezan si na WiFi, ali na njemu nema ELM327 adaptera. Ako znaš adresu, upiši je pod Napredno."))
     }
 
     private fun describe(n: AdapterNetwork) =
-        "adresa ${n.subnets().joinToString { "${it.first}/${it.second}" }}, ruter ${n.routers().joinToString()}, internet ${if (n.hasInternet) "da" else "ne"}"
+        "adresa ${n.subnets().joinToString { "${it.first}/${it.second}" }}, ruter ${n.routers().joinToString()}, internet ${if (n.hasInternet) tr("da") else tr("ne")}"
 
     /** The link is kept open: some adapters do not accept a second connection right away. */
     private suspend fun find(n: AdapterNetwork): Link? {
@@ -302,7 +410,7 @@ class Controller(private val context: Context, private val log: AppLog) {
         if (places.isEmpty()) log.line("Nema adresa za probu na ovoj mreži")
         for ((h, p) in places) {
             currentCoroutineContext().ensureActive()
-            status("Tražim adapter na $h…")
+            status(tr("Tražim adapter na %s…", h))
             var l: Link? = null
             try {
                 l = n.dial(h, p, if (manual) 6000 else 2000)
@@ -323,8 +431,8 @@ class Controller(private val context: Context, private val log: AppLog) {
 
     private fun explain(e: Exception) = when {
         net?.lost == true -> WIFI_GONE
-        e is SocketException -> "Veza sa adapterom je prekinuta."
-        else -> e.message ?: "Greška u vezi."
+        e is SocketException -> tr("Veza sa adapterom je prekinuta.")
+        else -> e.message ?: tr("Greška u vezi.")
     }
 
     private fun status(text: String) = _state.update { it.copy(status = text) }
@@ -378,7 +486,7 @@ class Controller(private val context: Context, private val log: AppLog) {
         releaseNet()
         _state.update {
             it.copy(
-                conn = ConnState.Off, failed = false, status = "Nije povezano", monitoring = false, sensors = emptyList(),
+                conn = ConnState.Off, failed = false, status = tr("Nije povezano"), monitoring = false, sensors = emptyList(),
                 codes = null, freeze = null, rate = 0.0, viaApp = false, canRetryNetwork = false, clearSituation = null,
             )
         }
@@ -422,33 +530,42 @@ class Controller(private val context: Context, private val log: AppLog) {
 
     fun cancelClear() = _state.update { it.copy(clearSituation = null) }
 
-    fun readCodes() = job("Čitam greške…") { s ->
+    fun readCodes() = job(tr("Čitam greške…")) { s ->
         val codes = s.readCodes()
-        _state.update { it.copy(codes = codes) }
-        progress("Čitam freeze frame…")
+        sawCodes(codes)
+        progress(tr("Čitam freeze frame…"))
         val ff = s.readFreezeFrame()
         _state.update { it.copy(freeze = ff) }
     }
 
-    fun makeReport() = job("Pravim izveštaj…") { s ->
-        val f = saveReport(s, "izvestaj", full = true)
-        say("Sačuvano: ${f.name}")
+    private fun sawCodes(c: Codes) {
+        _state.update { it.copy(codes = c) }
+        if (!_state.value.demo) updateVehicle { it.copy(codesSeen = it.codesSeen + c.stored.orEmpty() + c.pending.orEmpty()) }
     }
 
-    /** Reads manufacturer blocks; see [ObdSession.scanManufacturer]. */
-    fun scanManufacturer() = job("Ispitujem Fiat podatke…") { s ->
+    fun makeReport() = job(tr("Pravim izveštaj…")) { s ->
+        val f = saveReport(s, "izvestaj", full = true)
+        say(tr("Sačuvano: %s", f.name))
+    }
+
+    /** Everything the ECU tells, saved for later study; see [ObdSession.readEverything]. */
+    fun readEverything(memory: Boolean) = job(tr("Čitam sve iz ECU-a…")) { s ->
         if (_state.value.monitoring) {
-            say("Prvo zaustavi praćenje.")
+            say(tr("Prvo zaustavi praćenje."))
             return@job
         }
-        val title = "StiloDiag ${BuildConfig.VERSION_NAME} - fiat-ispitivanje" + if (_state.value.demo) " - DEMO, NIJE SA AUTA" else ""
-        val f = saveText("fiat-ispitivanje", s.scanManufacturer(title, ::progress))
-        say("Sačuvano: ${f.name}")
+        val v = _state.value.vehicle
+        val demo = _state.value.demo
+        val title = "VehicleDiag ${BuildConfig.VERSION_NAME} - ecu-sve" + if (demo) tr(" - DEMO, NIJE SA AUTA") else " - ${v?.name}"
+        var vin = ""
+        val f = saveText("ecu-sve", s.readEverything(title, v?.codesSeen.orEmpty(), memory, { vin = it }, ::progress))
+        if (!demo) updateVehicle { it.copy(fullReadAt = stamp(), fullReadFile = f.name, vin = vin.ifEmpty { it.vin }) }
+        say(tr("Sačuvano: %s", f.name))
     }
 
     private suspend fun saveReport(s: ObdSession, kind: String, full: Boolean): File {
-        val title = "StiloDiag ${BuildConfig.VERSION_NAME} - $kind" +
-            if (_state.value.demo) " - DEMO, NIJE SA AUTA" else ""
+        val title = "VehicleDiag ${BuildConfig.VERSION_NAME} - $kind" +
+            if (_state.value.demo) tr(" - DEMO, NIJE SA AUTA") else " - ${_state.value.vehicle?.name}"
         return saveText(kind, s.buildReport(title, full, ::progress))
     }
 
@@ -458,45 +575,46 @@ class Controller(private val context: Context, private val log: AppLog) {
             file.writeText(text)
         } catch (e: IOException) {
             file.delete()
-            throw StorageException("Fajl ne može da se sačuva (pun telefon?): ${e.message}", e)
+            throw StorageException(tr("Fajl ne može da se sačuva (pun telefon?): %s", e.message), e)
         }
         refreshFiles()
         return file
     }
 
     /** Clearing also erases the freeze frame, so nothing is cleared unless the evidence was saved first. */
-    fun clearCodes(confirmed: Boolean = false) = job("Proveravam stanje pre brisanja…") { s ->
+    fun clearCodes(confirmed: Boolean = false) = job(tr("Proveravam stanje pre brisanja…")) { s ->
         val situation = s.clearSituation()
         _state.update { it.copy(clearSituation = if (confirmed) null else situation) }
         if (situation != null && !confirmed) return@job
-        progress("Čuvam izveštaj pre brisanja…")
+        progress(tr("Čuvam izveštaj pre brisanja…"))
         if (s.readCodes().stored == null) {
-            say("ECU nije odgovorio na čitanje grešaka, pa brisanje nije pokušano.")
+            say(tr("ECU nije odgovorio na čitanje grešaka, pa brisanje nije pokušano."))
             return@job
         }
         val f = try {
             saveReport(s, "pre-brisanja", full = false)
         } catch (e: StorageException) {
-            throw StorageException("Greške NISU obrisane. ${e.message}", e)
+            throw StorageException(tr("Greške NISU obrisane. %s", e.message), e)
         } catch (e: IOException) {
-            throw IOException("Izveštaj nije sačuvan, greške NISU obrisane. ${e.message}", e)
+            throw IOException(tr("Izveštaj nije sačuvan, greške NISU obrisane. %s", e.message), e)
         }
-        progress("Brišem greške…")
-        onEvent("Brisanje grešaka na zahtev korisnika. ${situation ?: "Motor ne radi."}")
+        progress(tr("Brišem greške…"))
+        onEvent(tr("Brisanje grešaka na zahtev korisnika. %s", situation ?: tr("Motor ne radi.")))
         when (val r = s.clearCodes(confirmed = confirmed)) {
             is ClearResult.NeedsConfirm -> _state.update { it.copy(clearSituation = r.situation) }
             is ClearResult.Refused -> {
-                onEvent("Brisanje nije uspelo: ${r.reason}")
+                onEvent(tr("Brisanje nije uspelo: %s", r.reason))
                 say(r.reason)
             }
             is ClearResult.Done -> {
-                _state.update { it.copy(codes = r.after, freeze = null) }
+                sawCodes(r.after)
+                _state.update { it.copy(freeze = null) }
                 val left = r.after.stored
                 say(
                     when {
-                        left == null -> "ECU je potvrdio brisanje, ali posle toga ne odgovara na čitanje."
-                        left.isEmpty() -> "Obrisano. Stanje pre brisanja: ${f.name}"
-                        else -> "Posle brisanja i dalje stoji: ${left.joinToString(", ")}"
+                        left == null -> tr("ECU je potvrdio brisanje, ali posle toga ne odgovara na čitanje.")
+                        left.isEmpty() -> tr("Obrisano. Stanje pre brisanja: %s", f.name)
+                        else -> tr("Posle brisanja i dalje stoji: %s", left.joinToString(", "))
                     }
                 )
             }
@@ -510,8 +628,7 @@ class Controller(private val context: Context, private val log: AppLog) {
     fun followTurbo() = hide { st -> st.hidden + st.sensors.map { it.key } - Sensors.turboKeys }
 
     private fun hide(change: (AppState) -> Set<String>) {
-        _state.update { it.copy(hidden = change(it)) }
-        prefs.edit { putStringSet("hidden", _state.value.hidden) }
+        updateVehicle { it.copy(hidden = change(_state.value)) }
     }
 
     private val history = HashMap<String, ArrayDeque<Point>>()
@@ -545,14 +662,14 @@ class Controller(private val context: Context, private val log: AppLog) {
             previous?.join()
             while (isActive) {
                 try {
-                    val s = session ?: throw IOException("Nema veze.")
+                    val s = session ?: throw IOException(tr("Nema veze."))
                     Monitor(
                         s,
                         sensors = { _state.value.hidden.let { h -> s.sensors.filter { it.key !in h } } },
                         onSample = ::onSample,
                         onMiss = { sensor, raw -> record { it.miss(sensor, raw) } },
-                        onEvent = { onEvent(it) },
-                        onCodes = { c -> _state.update { it.copy(codes = c) } },
+                        onEvent = { kind, text -> onEvent(text, kind) },
+                        onCodes = ::sawCodes,
                         checkCodes = { writer != null },
                     ).run()
                 } catch (e: CancellationException) {
@@ -560,7 +677,7 @@ class Controller(private val context: Context, private val log: AppLog) {
                 } catch (e: Exception) {
                     if (!isActive) break
                     log.error("tokom praćenja", e)
-                    onEvent("Veza prekinuta: ${explain(e)}")
+                    onEvent(tr("Veza prekinuta: %s", explain(e)))
                     if (!reconnect()) break
                 }
             }
@@ -573,18 +690,18 @@ class Controller(private val context: Context, private val log: AppLog) {
         var tries = 0
         while (true) {
             closeLink()
-            _state.update { it.copy(conn = ConnState.Connecting, status = "Veza prekinuta, ponovo povezujem…", rate = 0.0) }
+            _state.update { it.copy(conn = ConnState.Connecting, status = tr("Veza prekinuta, ponovo povezujem…"), rate = 0.0) }
             delay(waitMs)
             try {
                 open(_state.value.demo, prompt = false)
-                onEvent("Veza ponovo uspostavljena")
+                onEvent(tr("Veza ponovo uspostavljena"))
                 return true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 log.error("pri ponovnom povezivanju", e)
-                onEvent("Ponovno povezivanje nije uspelo: ${e.message}", mark = false)
+                onEvent(tr("Ponovno povezivanje nije uspelo: %s", e.message), mark = false)
                 if (!_state.value.demo && Build.VERSION.SDK_INT >= 29 && asksLeft == 0) _state.update { it.copy(canRetryNetwork = true) }
                 if (writer == null && ++tries >= 4) {
                     closeLink()
@@ -592,7 +709,7 @@ class Controller(private val context: Context, private val log: AppLog) {
                     _state.update {
                         it.copy(
                             conn = ConnState.Off, failed = true, monitoring = false, rate = 0.0, viaApp = false, canRetryNetwork = false,
-                            status = "Veza sa adapterom je izgubljena. ${e.message}",
+                            status = tr("Veza sa adapterom je izgubljena. %s", e.message),
                         )
                     }
                     return false
@@ -644,27 +761,27 @@ class Controller(private val context: Context, private val log: AppLog) {
             write(w)
         } catch (e: IOException) {
             log.error("pri upisu u ${w.file.name}", e)
-            endRecording(w, "Snimanje je prekinuto, log ne može da se upiše (pun telefon?). Ranije snimljeno je u ${w.file.name}.")
+            endRecording(w, tr("Snimanje je prekinuto, log ne može da se upiše (pun telefon?). Ranije snimljeno je u %s.", w.file.name))
         }
     }
 
-    private fun onEvent(text: String, mark: Boolean = true) {
+    private fun onEvent(text: String, kind: EventKind = EventKind.Info, mark: Boolean = true) {
         log.line("Događaj: $text")
         record { it.event(text) }
-        val fault = text.startsWith("NOVA GREŠKA")
+        val fault = kind == EventKind.NewFault
         if (fault) {
             val clock = LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"))
-            _state.update { it.copy(alerts = it.alerts + "${if (it.demo) "DEMO: " else ""}$text, u $clock") }
+            _state.update { it.copy(alerts = it.alerts + "${if (it.demo) tr("DEMO: ") else ""}${text}, u ${clock}") }
         }
-        val kind = if (fault) MarkKind.Fault else if (text.startsWith("OZNAKA")) MarkKind.User else MarkKind.Info
+        val line = if (fault) MarkKind.Fault else if (kind == EventKind.User) MarkKind.User else MarkKind.Info
         // Bookkeeping events go to the log only; a line on the chart means something happened.
-        if (!mark || text.startsWith("Početno stanje") || text.startsWith("Freeze frame")) return
-        synchronized(history) { marks.addLast(Mark(now(), text, kind)) }
+        if (!mark || kind == EventKind.Baseline || kind == EventKind.FreezeFrame) return
+        synchronized(history) { marks.addLast(Mark(now(), text, line)) }
     }
 
     fun mark() {
-        onEvent("OZNAKA korisnika")
-        say("Označeno")
+        onEvent(tr("OZNAKA korisnika"), EventKind.User)
+        say(tr("Označeno"))
     }
 
     fun startRecording() {
@@ -676,19 +793,20 @@ class Controller(private val context: Context, private val log: AppLog) {
             LogWriter(
                 file,
                 listOf(
-                    "app" to "StiloDiag ${BuildConfig.VERSION_NAME}",
-                    "source" to if (st.demo) "DEMO - izmišljeni podaci, NIJE SA AUTA" else "ELM327 WiFi",
+                    "app" to "VehicleDiag ${BuildConfig.VERSION_NAME}",
+                    "vehicle" to if (st.demo) "DEMO" else st.vehicle?.name.orEmpty(),
+                    "source" to if (st.demo) tr("DEMO - izmišljeni podaci, NIJE SA AUTA") else "ELM327 WiFi",
                     "start" to LocalDateTime.now().toString(),
                     "adapter" to s.adapter,
                     "protocol" to s.protocol,
                     "supported_pids" to s.supported.joinToString(" ") { "%02X".format(it) },
                     "chosen" to st.followed.joinToString(" ") { it.key },
-                    "note" to "Greske se proveravaju na oko 10 s, a ECU ih moze upisati i kasnije nego sto su nastale.",
+                    "note" to tr("Greške se proveravaju na oko 10 s, a ECU ih može upisati i kasnije nego što su nastale."),
                 ),
             )
         } catch (e: IOException) {
             log.error("pri otvaranju loga", e)
-            say("Log ne može da se otvori: ${e.message}")
+            say(tr("Log ne može da se otvori: %s", e.message))
             return
         }
         writer = w
@@ -700,9 +818,9 @@ class Controller(private val context: Context, private val log: AppLog) {
     }
 
     fun stopRecording() {
-        record { it.event("Kraj snimanja") }
+        record { it.event(tr("Kraj snimanja")) }
         val w = writer ?: return
-        endRecording(w, "Sačuvano: ${w.file.name}")
+        endRecording(w, tr("Sačuvano: %s", w.file.name))
     }
 
     private fun endRecording(w: LogWriter, message: String) {
@@ -712,7 +830,7 @@ class Controller(private val context: Context, private val log: AppLog) {
             w.close()
         } catch (e: IOException) {
             log.error("pri zatvaranju ${w.file.name}", e)
-            if (text.startsWith("Sačuvano")) text = "Kraj loga ${w.file.name} možda nije sačuvan: ${e.message}"
+            if (text.startsWith(tr("Sačuvano"))) text = tr("Kraj loga %s možda nije sačuvan: %s", w.file.name, e.message)
         }
         log.line(text)
         _state.update { it.copy(recording = null) }
@@ -725,13 +843,18 @@ class Controller(private val context: Context, private val log: AppLog) {
 
     private fun newFile(kind: String, ext: String): File {
         val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
-        return File(logDir, "${if (_state.value.demo) "DEMO-" else ""}$kind-$stamp.$ext")
+        val v = _state.value.vehicle
+        if (_state.value.demo || v == null) return File(logDir, "DEMO-$kind-$stamp.$ext")
+        return File(File(logDir, v.id).apply { mkdirs() }, "${v.slug}-$kind-$stamp.$ext")
     }
 
     private fun refreshFiles() {
-        val list = logDir.listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
+        val list = logDir.walk().filter { it.isFile }.sortedByDescending { it.lastModified() }.toList()
         _state.update { it.copy(files = list) }
     }
+
+    /** Id of the vehicle a log belongs to; null for demo logs and those from before there were vehicles. */
+    fun vehicleOf(f: File): String? = f.parentFile?.name?.takeIf { f.parentFile != logDir }
 
     /** A copy to share, made fresh each time. Null when it could not be made. */
     fun exportDiary(): File? = try {
@@ -740,7 +863,7 @@ class Controller(private val context: Context, private val log: AppLog) {
         val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
         File(dir, "dnevnik-$stamp.txt").also { log.exportTo(it) }
     } catch (e: IOException) {
-        say("Dnevnik ne može da se pripremi: ${e.message}")
+        say(tr("Dnevnik ne može da se pripremi: %s", e.message))
         null
     }
 
@@ -756,7 +879,7 @@ class Controller(private val context: Context, private val log: AppLog) {
 
     companion object {
         const val WINDOW_MS = 60_000L
-        private const val WIFI_GONE = "WiFi adaptera je nestao. Proveri kontakt i poveži se ponovo."
+        private val WIFI_GONE get() = tr("WiFi adaptera je nestao. Proveri kontakt i poveži se ponovo.")
         fun now() = System.nanoTime() / 1_000_000
     }
 }

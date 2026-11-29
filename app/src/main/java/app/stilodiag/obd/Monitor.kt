@@ -1,8 +1,11 @@
 package app.stilodiag.obd
 
+import app.stilodiag.tr
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+
+enum class EventKind { Info, Baseline, NewFault, FreezeFrame, User }
 
 /**
  * Polls the chosen sensors in a loop. The important ones every round; of the rest, two per round
@@ -13,7 +16,7 @@ class Monitor(
     private val sensors: () -> List<Sensor>,
     private val onSample: (Sensor, Double, String) -> Unit,
     private val onMiss: (Sensor, String) -> Unit,
-    private val onEvent: (String) -> Unit,
+    private val onEvent: (EventKind, String) -> Unit,
     private val onCodes: (Codes) -> Unit,
     private val checkCodes: () -> Boolean,
     private val codesEveryMs: Long = 10_000,
@@ -78,9 +81,9 @@ class Monitor(
             // Adapter voltage keeps answering with the ignition off, so it does not count here.
             if (asked > 0) {
                 if (answered == 0) {
-                    if (++deadRounds == 3) onEvent("ECU ne odgovara")
+                    if (++deadRounds == 3) onEvent(EventKind.Info, tr("ECU ne odgovara"))
                 } else {
-                    if (deadRounds >= 3) onEvent("ECU ponovo odgovara")
+                    if (deadRounds >= 3) onEvent(EventKind.Info, tr("ECU ponovo odgovara"))
                     deadRounds = 0
                 }
             }
@@ -98,7 +101,7 @@ class Monitor(
     /** Compares with the last known lists. A missing answer never counts as "code disappeared". */
     private suspend fun report(old: Codes?, new: Codes): Codes {
         if (old == null) {
-            onEvent("Početno stanje - sačuvane: ${ObdSession.show(new.stored)}; pending: ${ObdSession.show(new.pending)}")
+            onEvent(EventKind.Baseline, tr("Početno stanje - sačuvane: %s; pending: %s", ObdSession.show(new.stored), ObdSession.show(new.pending)))
             return new
         }
         var appeared = false
@@ -106,15 +109,15 @@ class Monitor(
             if (b == null) return
             for (c in b - (a ?: emptyList()).toSet()) {
                 appeared = true
-                onEvent("NOVA GREŠKA ($label): $c")
+                onEvent(EventKind.NewFault, tr("NOVA GREŠKA (%s): %s", label, c))
             }
-            for (c in (a ?: emptyList()) - b.toSet()) onEvent("Greška više nije prijavljena ($label): $c")
+            for (c in (a ?: emptyList()) - b.toSet()) onEvent(EventKind.Info, tr("Greška više nije prijavljena (%s): %s", label, c))
         }
-        diff("sačuvana", old.stored, new.stored)
+        diff(tr("sačuvana"), old.stored, new.stored)
         diff("pending", old.pending, new.pending)
         if (appeared) {
             val ff = session.readFreezeFrame()
-            onEvent("Freeze frame: ${ff.code ?: ff.note} " + ff.values.joinToString("; ") { "${it.first}=${it.second}" })
+            onEvent(EventKind.FreezeFrame, tr("Freeze frame: %s ", ff.code ?: ff.note) + ff.values.joinToString("; ") { "${it.first}=${it.second}" })
         }
         return Codes(new.stored ?: old.stored, new.pending ?: old.pending, new.readAt)
     }

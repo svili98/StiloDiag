@@ -2,6 +2,8 @@ package app.stilodiag
 
 import app.stilodiag.data.AppLog
 import app.stilodiag.data.LogWriter
+import app.stilodiag.data.Vehicle
+import app.stilodiag.data.VehicleStore
 import app.stilodiag.obd.*
 import kotlinx.coroutines.*
 import org.junit.Assert.*
@@ -142,7 +144,7 @@ class ObdTest {
         val stopped = DemoLink(replyMs = 1, faultReturnsMs = 0, engineRunning = { false })
         val s = ObdSession.open(Elm(stopped))
         assertTrue(s.clearCodes(0) is ClearResult.Done)
-        val m = Monitor(s, { s.sensors }, { _, _, _ -> samples++ }, { _, _ -> }, { events += it }, {}, { true }, codesEveryMs = 200)
+        val m = Monitor(s, { s.sensors }, { _, _, _ -> samples++ }, { _, _ -> }, { _, e -> events += e }, {}, { true }, codesEveryMs = 200)
         withTimeoutOrNull(20_000) {
             val j = launch(Dispatchers.IO) { m.run() }
             while (events.none { it.startsWith("Freeze frame: P0046") }) delay(50)
@@ -229,7 +231,7 @@ class ObdTest {
         }
         assertTrue(s!!.fiatBlocks)
         val seen = java.util.concurrent.ConcurrentHashMap<String, Int>()
-        val m = Monitor(s, { s.sensors }, { x, _, _ -> seen.merge(x.key, 1, Int::plus) }, { _, _ -> }, {}, {}, { true }, 500)
+        val m = Monitor(s, { s.sensors }, { x, _, _ -> seen.merge(x.key, 1, Int::plus) }, { _, _ -> }, { _, _ -> }, {}, { true }, 500)
         withTimeoutOrNull(6000) { m.run() }
         for (k in listOf("A1.z", "A1.s", "A1.d", "A0", "0C", "0B")) assertTrue("$k $seen", (seen[k] ?: 0) > 3)
         assertEquals("codes still read between blocks", listOf("P0046"), s.readCodes().stored)
@@ -269,6 +271,141 @@ class ObdTest {
         assertEquals(80.0, s.read(Sensors.of(0x05)!!).value!!, 0.0)
     }
 
+    private fun spied(inner: Link) = Override(inner, "none", "") { false }
+
+    @Test fun rememberedVehicleIsNotReadAgain() = runBlocking {
+        val first = spied(DemoLink(replyMs = 1))
+        val a = ObdSession.open(Elm(first))
+        assertFalse(a.fromMemory)
+        val second = spied(DemoLink(replyMs = 1))
+        val b = ObdSession.open(Elm(second), "5", remembered = a.known)
+        assertTrue(b.fromMemory)
+        assertEquals(a.sensors.map { it.key }, b.sensors.map { it.key })
+        assertEquals(a.supported, b.supported)
+        assertTrue("${first.sent.size} then ${second.sent.size}", second.sent.size < first.sent.size - 12)
+        assertTrue(second.sent.none { it == "0120" || it == "0170" || it == "010C1" })
+        assertEquals(listOf("P0046"), b.readCodes().stored)
+        assertEquals("the learned address still works", true, b.readEverythingWorks())
+    }
+
+    private suspend fun ObdSession.readEverythingWorks() = read(Sensors.of(0x0C)!!).value != null
+
+    @Test fun anotherCarIsNoticed() = runBlocking {
+        val known = ObdSession.open(Elm(DemoLink(replyMs = 1))).known
+        val otherPids = Override(DemoLink(replyMs = 1), "0100", "4100BE3EB811") { true }
+        try {
+            ObdSession.open(Elm(otherPids), "5", remembered = known)
+            fail()
+        } catch (_: VehicleMismatchException) {
+        }
+        val fiat = ObdSession.open(Elm(DemoLink(replyMs = 1, fiat = true, engineRunning = { false })))
+        assertEquals("1037371889000000", fiat.known.calibration)
+        val otherSoftware = Override(DemoLink(replyMs = 1, fiat = true), "0904", "49040131303337\r49040233373138\r49040339393030\r49040430303030") { true }
+        try {
+            ObdSession.open(Elm(otherSoftware), "5", remembered = fiat.known)
+            fail()
+        } catch (_: VehicleMismatchException) {
+        }
+        // No answer about the software is not a different car, and a reconnect does not even ask.
+        val silent = Override(DemoLink(replyMs = 1, fiat = true), "0904", "NO DATA") { true }
+        assertTrue(ObdSession.open(Elm(silent), "5", remembered = fiat.known).fromMemory)
+        val re = spied(DemoLink(replyMs = 1, fiat = true))
+        ObdSession.open(Elm(re), "5", remembered = fiat.known, reconnecting = true)
+        assertTrue("0904" !in re.sent)
+    }
+
+    @Test fun vehiclesSurviveSavingAndLoading() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("vehicles").toFile()
+        val store = VehicleStore(dir)
+        assertEquals("v1", store.nextId())
+        val known = ObdSession.open(Elm(DemoLink(replyMs = 1))).known
+        val v = Vehicle(
+            "v1", "Stilo šđčćž = # : 1.9", '5', known, "29.11.2026 18:00", "ZFA19200000123456", setOf("10", "70.z"), setOf("P0046", "P0235"),
+            "29.11.2026 18:30", "Stilo-ecu-sve.txt",
+        )
+        store.save(v)
+        store.save(Vehicle("v2", "Drugi"))
+        assertEquals("v3", store.nextId())
+        val (a, b) = VehicleStore(dir).all()
+        assertEquals(v.copy(known = null), a.copy(known = null))
+        assertEquals(known.supported, a.known!!.supported)
+        assertEquals(known.samples.mapValues { it.value.toList() }, a.known!!.samples.mapValues { it.value.toList() })
+        assertEquals(listOf(known.blocks, known.suffix, known.calibration, known.header, known.adapter), a.known!!.run { listOf(blocks, suffix, calibration, header, adapter) })
+        assertEquals("Drugi", b.name)
+        assertNull(b.known)
+        assertEquals("Stilo-sdccz-1-9", v.slug)
+        assertEquals("v2", Vehicle("v2", "  ").slug)
+        store.delete("v1")
+        assertEquals(listOf("v2"), store.all().map { it.id })
+        java.io.File(dir, "v9.properties").writeText("name=x\nk.supported=ZZ")
+        assertEquals("a broken file does not hide the others", listOf("v2"), store.all().map { it.id })
+    }
+
+    @Test fun vinIsGivenToTheUserButNotToTranscripts() = runBlocking {
+        val vin = "ZFA19200000123456"
+        val hex = vin.map { "%02X".format(it.code) }.joinToString("")
+        val link = Override(DemoLink(replyMs = 1, engineRunning = { false }), "1A90", "5A90$hex") { true }
+        val lines = mutableListOf<String>()
+        var got = ""
+        val s = ObdSession.open(Elm(link, { t, _ -> lines += t }))
+        val text = s.readEverything("t", onVin = { got = it })
+        assertEquals(vin, got)
+        assertTrue(text.contains("1A90 VIN: $vin"))
+        assertTrue(lines.any { it.contains("1A90") && it.contains("[VIN]") })
+        assertTrue(lines.none { it.contains(hex) || it.contains(vin) })
+        assertTrue(text.substringAfter("=====").let { !it.contains(hex) && !it.contains(vin) })
+    }
+
+    @Test fun memoryIsOnlyTriedWhenAskedAndWithTheEngineOff() = runBlocking {
+        val off = spied(DemoLink(replyMs = 1, engineRunning = { false }))
+        val text = ObdSession.open(Elm(off)).readEverything("t", memory = true)
+        assertEquals(listOf("2308000010", "230C000010"), off.sent.filter { it.startsWith("23") })
+        assertTrue(text.contains("bez otključavanja"))
+        assertTrue("nothing is unlocked", off.sent.none { it.startsWith("27") || it.startsWith("10") })
+        val running = Override(DemoLink(replyMs = 1, engineRunning = { false }), "010C", "410C0D48") { true }
+        ObdSession.open(Elm(running)).readEverything("t", memory = true)
+        assertTrue(running.sent.none { it.startsWith("23") })
+        val elm = Elm(DemoLink(replyMs = 1))
+        for ((a, n) in listOf(0x000000 to 16, 0x07FFFF to 1, 0x100000 to 16, 0x080000 to 17, 0x080000 to 0)) try {
+            elm.readMemory(a, n)
+            fail("$a $n")
+        } catch (_: IllegalArgumentException) {
+        }
+    }
+
+    @Test fun codesEncodeBack() {
+        for (c in listOf("P0046", "P0235", "C1234", "U0100", "B2FFF")) Dtc.encode(c)!!.let { assertEquals(c, Dtc.decode(it.first, it.second)) }
+        for (c in listOf("", "X0046", "P004", "P4046", "P00460")) assertNull(Dtc.encode(c))
+    }
+
+    /** Every text in the code must have an English one with the same placeholders. */
+    @Test fun englishIsComplete() {
+        fun unescape(s: String) = s.replace("\\n", "\n").replace("\\\"", "\"")
+        val call = Regex("""\btr\("((?:[^"\\]|\\.)*)"""")
+        val keys = java.io.File("src/main/java").walk().filter { it.extension == "kt" }
+            .flatMap { f -> call.findAll(f.readText()).map { unescape(it.groupValues[1]) } }.toMutableSet()
+        assertTrue("found ${keys.size}", keys.size > 250)
+        keys += Sensors.all.map { it.label } + Sensors.fiat.map { it.label } + Sensors.boost.label + Sensors.adapterVoltage.label
+        keys += Dtc.texts.values
+        assertEquals(emptyList<String>(), keys.filter { it !in english })
+        val holes = Regex("%[0-9.]*[a-zA-Z]")
+        for ((sr, en) in english) assertEquals(sr, holes.findAll(sr).map { it.value }.toList(), holes.findAll(en).map { it.value }.toList())
+        for ((sr, en) in english) assertEquals("spaces: $sr", sr.length - sr.trimEnd(' ').length to sr.startsWith(" "), en.length - en.trimEnd(' ').length to en.startsWith(" "))
+        assertEquals("no leftovers in English", emptyList<String>(), english.values.filter { it.any { c -> c in "čćšžđČĆŠŽĐ" } })
+    }
+
+    @Test fun languageSwitches() {
+        try {
+            Lang.set("en")
+            assertEquals("RPM", Sensors.of(0x0C)!!.name)
+            assertEquals("Boost pressure, commanded", Sensors.all.single { it.key == "70.z" }.name)
+            assertEquals("The car is moving (5 km/h).", tr("Auto se kreće (%s km/h).", 5))
+        } finally {
+            Lang.set("sr")
+        }
+        assertEquals("Pritisak turbine, stvarno", Sensors.all.single { it.key == "70.s" }.name)
+    }
+
     @Test fun otherDecodes() {
         assertEquals(-40.0, value("05", 0)!!, 0.0)
         assertEquals(0.0, value("2D", 128)!!, 0.0)
@@ -288,7 +425,7 @@ class ObdTest {
     @Test fun monitorCoversEverySensorAndKeepsImportantOnesFast() = runBlocking {
         val counts = java.util.concurrent.ConcurrentHashMap<String, Int>()
         val s = ObdSession.open(Elm(DemoLink(replyMs = 2)))
-        val m = Monitor(s, { s.sensors }, { x, _, _ -> counts.merge(x.key, 1, Int::plus) }, { _, _ -> }, {}, {}, { false })
+        val m = Monitor(s, { s.sensors }, { x, _, _ -> counts.merge(x.key, 1, Int::plus) }, { _, _ -> }, { _, _ -> }, {}, { false })
         withTimeoutOrNull(9_000) { m.run() }
         assertEquals(s.sensors.map { it.key }.toSet(), counts.keys.toSet())
         assertTrue(counts.toString(), counts["70.s"]!! > counts["10"]!! && counts["10"]!! > counts["05"]!!)
@@ -306,11 +443,16 @@ class ObdTest {
         }
         val s = ObdSession.open(Elm(link))
         sent.clear()
-        val text = s.scanManufacturer("t")
+        val text = s.readEverything("t")
         assertTrue(text, text.contains("Nađeno blokova: 2; odbijeno: {12=254}"))
         assertTrue(text.contains("[VIN]") && !text.contains("5A4641"))
         assertTrue(text.contains("krug 5"))
-        for (c in sent) assertTrue(c, c.isEmpty() || c.startsWith("AT") || c.startsWith("01") || Regex("21[0-9A-F]{2}").matches(c))
+        val allowed = Regex("AT.*|01[0-9A-F]{2}1?|02[0-9A-F]{2,4}|03|050000|06[0-9A-F]{2}|07|09[0-9A-F]{2}|1A[89][0-9A-F]|180[02]FF00|17[0-9A-F]{4}|21[0-9A-F]{2}")
+        for (c in sent) assertTrue(c, c.isEmpty() || allowed.matches(c))
+        assertTrue("no memory unless asked for", sent.none { it.startsWith("23") })
+        for (part in listOf("Svi PID-ovi", "0C Obrtaji", "1A91: 3535313930383538", "\"55190858\"", "P0046 status E0", "170046 (P0046): 57010046E0"))
+            assertTrue(part, text.contains(part))
+        assertTrue("all PIDs tried", (0..0xFF).all { "01%02X".format(it) in sent })
         assertEquals("back on normal OBD", listOf("P0046"), s.readCodes().stored)
     }
 
@@ -346,7 +488,7 @@ class ObdTest {
             val s = "%02X".format(a)
             if (attempt(s + tail) || attempt(s.lowercase() + tail)) passed += s
         }
-        assertEquals(sortedSetOf("01", "02", "03", "07", "09"), passed)
+        assertEquals(sortedSetOf("01", "02", "03", "05", "06", "07", "09"), passed)
         for (c in listOf(
             "ATPP00SV00", "ATPPFFON", "ATBRD23", "ATSH000000", "ATSH7E0", "ATMA", "ATCRA", "ATFI", "ATSI", "ATWM", "ATSW00",
             "ATIIA10", "ATCAF0", "ATZ\r04", "0100\n04", "14FF00", "2E0000", "3B00", "300000", "310000", "2F0000", "2701", "1101", "1085", "340000",
@@ -389,7 +531,7 @@ class ObdTest {
         val s = ObdSession.open(Elm(link))
         on = true
         try {
-            s.scanManufacturer("t")
+            s.readEverything("t")
             fail()
         } catch (_: RefusedException) {
         }
@@ -401,17 +543,42 @@ class ObdTest {
             lateinit var link: Override
             link = Override(DemoLink(replyMs = 1, engineRunning = { false }), "010D", answer) { link.sent.count { it.startsWith("21") } >= 40 }
             val s = ObdSession.open(Elm(link))
-            val text = s.scanManufacturer("t")
+            val text = s.readEverything("t")
             assertTrue(text, text.contains("PREKINUTO") && text.contains(reason))
             assertEquals("stopped at the next check", 48, link.sent.count { it.startsWith("21") })
             assertEquals("back on normal OBD", listOf("P0046"), s.readCodes().stored)
         }
     }
 
+    @Test fun readEverythingKeepsWhatItHasWhenTheAdapterDies() = runBlocking {
+        val inner = DemoLink(replyMs = 1, engineRunning = { false })
+        var dead = false
+        val link = object : Link {
+            override fun write(bytes: ByteArray) {
+                if (String(bytes).trim() == "2140") dead = true
+                inner.write(bytes)
+            }
+            override fun read(timeoutMs: Int): ByteArray? {
+                if (dead) throw IOException("Adapter je prekinuo vezu.")
+                return inner.read(timeoutMs)
+            }
+            override fun close() = inner.close()
+        }
+        val text = ObdSession.open(Elm(link)).readEverything("t")
+        assertTrue(text.contains("PREKINUTO: Adapter je prekinuo vezu.") && text.contains("2101 (6 B)") && text.contains("0C Obrtaji"))
+    }
+
+    @Test fun readEverythingOnCanStaysWithObd() = runBlocking {
+        val link = Override(DemoLink(replyMs = 1, can = true, engineRunning = { false }), "xx", "") { false }
+        val text = ObdSession.open(Elm(link)).readEverything("t")
+        assertTrue(text.contains("0C Obrtaji") && text.contains("CAN"))
+        assertTrue(link.sent.none { it.startsWith("21") || it.startsWith("1A") || it.startsWith("18") || it.startsWith("ATSH") })
+    }
+
     @Test fun manufacturerScanRefusedWhileMoving() = runBlocking {
         val s = ObdSession.open(Elm(DemoLink(replyMs = 1)))
         try {
-            s.scanManufacturer("t")
+            s.readEverything("t")
             fail()
         } catch (_: RefusedException) {
         }

@@ -1,5 +1,6 @@
 package app.stilodiag.ui
 
+import app.stilodiag.tr
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -82,9 +83,9 @@ fun SensorChart(
             .semantics(mergeDescendants = true) {} // read out as one: name, value, unit
     ) {
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(sensor.name.removeSuffix(if (commanded != null) ", stvarno" else ""), color = c.muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            Text(if (commanded != null) sensor.title else sensor.name, color = c.muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
             if (atCursor != null)
-                Text("pre ${(now - atCursor.t) / 1000} s", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                Text(tr("pre %s s", (now - atCursor.t) / 1000), color = c.muted, style = MaterialTheme.typography.bodySmall)
             Text(shown?.let { Sensors.format(it.v) } ?: "–", color = c.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
             Text(sensor.unit, color = c.muted, style = MaterialTheme.typography.bodySmall)
         }
@@ -161,7 +162,7 @@ fun SensorChart(
             drawText(low, topLeft = Offset(2.dp.toPx(), h - low.size.height))
         }
         Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            for (t in listOf("−60 s", "−30 s", if (paused) "pauza" else "sada")) Text(t, color = c.muted, fontSize = 10.sp, lineHeight = 12.sp)
+            for (t in listOf("−60 s", "−30 s", if (paused) tr("pauza") else tr("sada"))) Text(t, color = c.muted, fontSize = 10.sp, lineHeight = 12.sp)
         }
     }
 }
@@ -182,13 +183,13 @@ private fun PairLegend(wanted: Point?, actual: Point?, unit: String) {
                     )
                 }
                 Text(
-                    "${if (isActual) "stvarno" else "zadato"} ${p?.let { Sensors.format(it.v) } ?: "–"} $unit",
+                    "${if (isActual) tr("stvarno") else tr("zadato")} ${p?.let { Sensors.format(it.v) } ?: "–"} ${unit}",
                     style = MaterialTheme.typography.bodySmall, color = c.muted,
                 )
             }
         }
         if (wanted != null && actual != null) Text(
-            "razlika ${Sensors.format(Math.round((actual.v - wanted.v) * 10) / 10.0)} $unit",
+            tr("razlika %s %s", Sensors.format(Math.round((actual.v - wanted.v) * 10) / 10.0), unit),
             style = MaterialTheme.typography.bodySmall, color = c.muted,
         )
     }
@@ -223,9 +224,9 @@ fun MarkLegend(kinds: Set<MarkKind>) {
             }
             Text(
                 when (kind) {
-                    MarkKind.Fault -> "nova greška"
-                    MarkKind.User -> "tvoja oznaka"
-                    MarkKind.Info -> "prekid veze / ECU"
+                    MarkKind.Fault -> tr("nova greška")
+                    MarkKind.User -> tr("tvoja oznaka")
+                    MarkKind.Info -> tr("prekid veze / ECU")
                 },
                 style = MaterialTheme.typography.bodySmall, color = c.muted,
             )

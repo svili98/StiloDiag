@@ -1,5 +1,6 @@
 package app.stilodiag.data
 
+import app.stilodiag.tr
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -140,7 +141,7 @@ private class TcpLink(private val socket: Socket) : Link {
         } catch (_: SocketTimeoutException) {
             return null
         }
-        if (n < 0) throw IOException("Adapter je prekinuo vezu.")
+        if (n < 0) throw IOException(tr("Adapter je prekinuo vezu."))
         return buffer.copyOf(n)
     }
 

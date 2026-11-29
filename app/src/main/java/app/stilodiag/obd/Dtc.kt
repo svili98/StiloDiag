@@ -1,7 +1,16 @@
 package app.stilodiag.obd
 
+import app.stilodiag.tr
+
 object Dtc {
     fun decode(a: Int, b: Int): String = "%c%d%X%02X".format("PCBU"[a shr 6], (a shr 4) and 3, a and 0xF, b)
+
+    /** "P0046" to its two bytes; null when it is not a code. */
+    fun encode(code: String): Pair<Int, Int>? {
+        if (!Regex("[PCBU][0-3][0-9A-F]{3}").matches(code)) return null
+        val v = code.drop(1).toInt(16)
+        return (("PCBU".indexOf(code[0]) shl 6) or (v shr 8)) to (v and 0xFF)
+    }
 
     /** On CAN the first byte is the code count; on K-line the codes start at once, zero padded. */
     fun decodeList(data: IntArray, isCan: Boolean): List<String> {
@@ -10,7 +19,7 @@ object Dtc {
     }
 
     /** Generic (SAE) meanings. Manufacturer-specific codes (P1xxx) are deliberately not guessed. */
-    private val texts = mapOf(
+    internal val texts = mapOf(
         "P0045" to "Solenoid regulacije turbine: prekid u kolu",
         "P0046" to "Solenoid regulacije turbine: kolo van opsega / loš rad",
         "P0047" to "Solenoid regulacije turbine: nizak signal",
@@ -44,5 +53,5 @@ object Dtc {
         "P0563" to "Napon sistema: visok",
     )
 
-    fun text(code: String): String = texts[code] ?: "Opis nije u aplikaciji"
+    fun text(code: String): String = tr(texts[code] ?: "Opis nije u aplikaciji")
 }

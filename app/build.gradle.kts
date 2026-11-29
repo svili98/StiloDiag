@@ -12,8 +12,8 @@ android {
         applicationId = "app.stilodiag"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.5"
+        versionCode = 9
+        versionName = "0.7"
     }
     buildFeatures {
         compose = true

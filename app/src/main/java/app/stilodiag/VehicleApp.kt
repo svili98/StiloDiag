@@ -9,12 +9,13 @@ import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
 
-class StiloApp : Application() {
+class VehicleApp : Application() {
     private val log by lazy { AppLog(File(filesDir, "diary")) }
     val controller by lazy { Controller(this, log) }
 
     override fun onCreate() {
         super.onCreate()
+        Lang.set(getSharedPreferences("settings", MODE_PRIVATE).getString("language", "")!!)
         val marker = File(filesDir, "crashed")
         val next = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, e ->
@@ -23,12 +24,12 @@ class StiloApp : Application() {
             next?.uncaughtException(thread, e)
         }
         log.line(
-            "===== Pokretanje: StiloDiag ${BuildConfig.VERSION_NAME}, Android ${Build.VERSION.RELEASE}, " +
+            "===== Pokretanje: VehicleDiag ${BuildConfig.VERSION_NAME}, Android ${Build.VERSION.RELEASE}, " +
                 "${Build.MANUFACTURER} ${Build.MODEL} ====="
         )
         logLastExit()
         if (marker.delete())
-            controller.say("Prošli put se aplikacija srušila. Razlog je u dnevniku, pošalji ga sa kartice Veza.")
+            controller.say(tr("Prošli put se aplikacija srušila. Razlog je u dnevniku, pošalji ga sa kartice Veza."))
     }
 
     /** Also covers what the handler above cannot see: the system killing the app, or the app freezing. */
