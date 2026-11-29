@@ -31,6 +31,7 @@ import app.stilodiag.Controller
 import app.stilodiag.Mark
 import app.stilodiag.MarkKind
 import app.stilodiag.Point
+import app.stilodiag.obd.Rate
 import app.stilodiag.obd.Sensor
 import app.stilodiag.obd.Sensors
 import kotlin.math.abs
@@ -55,6 +56,8 @@ internal fun axisRange(lo: Double, hi: Double): Pair<Double, Double> {
 fun SensorChart(
     sensor: Sensor,
     points: List<Point>,
+    /** The commanded value of the same thing, drawn dashed on the same scale. */
+    commanded: List<Point>?,
     marks: List<Mark>,
     now: Long,
     cursor: Long?,
@@ -67,6 +70,8 @@ fun SensorChart(
     val visible = points.filter { it.t >= start }
     val atCursor = cursor?.let { cur -> visible.minByOrNull { abs(it.t - cur) } }
     val shown = atCursor ?: visible.lastOrNull()
+    val wanted = commanded?.filter { it.t >= start }.orEmpty()
+    val wantedShown = if (cursor != null) wanted.minByOrNull { abs(it.t - cursor) } else wanted.lastOrNull()
     val currentNow by rememberUpdatedState(now)
 
     Column(
@@ -77,12 +82,13 @@ fun SensorChart(
             .semantics(mergeDescendants = true) {} // read out as one: name, value, unit
     ) {
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(sensor.name, color = c.muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            Text(sensor.name.removeSuffix(if (commanded != null) ", stvarno" else ""), color = c.muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
             if (atCursor != null)
                 Text("pre ${(now - atCursor.t) / 1000} s", color = c.muted, style = MaterialTheme.typography.bodySmall)
             Text(shown?.let { Sensors.format(it.v) } ?: "–", color = c.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
             Text(sensor.unit, color = c.muted, style = MaterialTheme.typography.bodySmall)
         }
+        if (commanded != null) PairLegend(wantedShown, shown, sensor.unit)
         Spacer(Modifier.height(4.dp))
         Canvas(
             Modifier
@@ -104,18 +110,24 @@ fun SensorChart(
             for (y in listOf(0f, h / 2, h)) drawLine(c.grid, Offset(0f, y), Offset(w, y), 1.dp.toPx())
             if (visible.isEmpty()) return@Canvas
 
-            val (lo, hi) = axisRange(visible.minOf { it.v }, visible.maxOf { it.v })
+            val both = visible + wanted
+            val (lo, hi) = axisRange(both.minOf { it.v }, both.maxOf { it.v })
             fun x(t: Long) = (t - start).toFloat() / Controller.WINDOW_MS * w
             fun y(v: Double) = (h - (v - lo) / (hi - lo) * h).toFloat()
 
             // A long pause is drawn as a gap, not bridged with an invented line.
-            val gap = if (sensor.fast) 4_000L else 20_000L
-            val path = Path()
-            var prev: Point? = null
-            for (p in visible) {
-                val last = prev
-                if (last == null || p.t - last.t > gap) path.moveTo(x(p.t), y(p.v)) else path.lineTo(x(p.t), y(p.v))
-                prev = p
+            val gap = when (sensor.rate) {
+                Rate.High -> 6_000L
+                Rate.Medium -> 25_000L
+                Rate.Low -> Controller.WINDOW_MS
+            }
+            fun pathOf(points: List<Point>) = Path().apply {
+                var prev: Point? = null
+                for (p in points) {
+                    val last = prev
+                    if (last == null || p.t - last.t > gap) moveTo(x(p.t), y(p.v)) else lineTo(x(p.t), y(p.v))
+                    prev = p
+                }
             }
             clipRect {
                 for (m in marks) drawLine(
@@ -129,7 +141,11 @@ fun SensorChart(
                     strokeWidth = 2.dp.toPx(),
                     pathEffect = dash(m.kind)?.let { d -> PathEffect.dashPathEffect(FloatArray(2) { d.toPx() }) },
                 )
-                drawPath(path, c.line, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                if (wanted.isNotEmpty()) drawPath(
+                    pathOf(wanted), c.ink,
+                    style = Stroke(1.5.dp.toPx(), join = StrokeJoin.Round, pathEffect = PathEffect.dashPathEffect(FloatArray(2) { 4.dp.toPx() })),
+                )
+                drawPath(pathOf(visible), c.line, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
             if (atCursor != null) {
                 drawLine(c.muted, Offset(x(atCursor.t), 0f), Offset(x(atCursor.t), h), 1.dp.toPx())
@@ -147,6 +163,34 @@ fun SensorChart(
         Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
             for (t in listOf("−60 s", "−30 s", if (paused) "pauza" else "sada")) Text(t, color = c.muted, fontSize = 10.sp, lineHeight = 12.sp)
         }
+    }
+}
+
+/** Names the two lines and gives both values; they are told apart by dash, not only by color. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PairLegend(wanted: Point?, actual: Point?, unit: String) {
+    val c = LocalChartColors.current
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        for (isActual in listOf(true, false)) {
+            val p = if (isActual) actual else wanted
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Canvas(Modifier.size(width = 18.dp, height = 10.dp)) {
+                    drawLine(
+                        if (isActual) c.line else c.ink, Offset(0f, size.height / 2), Offset(size.width, size.height / 2), 2.dp.toPx(),
+                        pathEffect = if (isActual) null else PathEffect.dashPathEffect(FloatArray(2) { 4.dp.toPx() }),
+                    )
+                }
+                Text(
+                    "${if (isActual) "stvarno" else "zadato"} ${p?.let { Sensors.format(it.v) } ?: "–"} $unit",
+                    style = MaterialTheme.typography.bodySmall, color = c.muted,
+                )
+            }
+        }
+        if (wanted != null && actual != null) Text(
+            "razlika ${Sensors.format(Math.round((actual.v - wanted.v) * 10) / 10.0)} $unit",
+            style = MaterialTheme.typography.bodySmall, color = c.muted,
+        )
     }
 }
 

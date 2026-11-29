@@ -2,11 +2,16 @@ package app.stilodiag
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import app.stilodiag.data.AdapterNetwork
 import app.stilodiag.data.AppLog
 import app.stilodiag.data.LogWriter
-import app.stilodiag.data.WifiLink
 import app.stilodiag.obd.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,10 +20,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.io.File
 import java.io.IOException
+import java.net.SocketException
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
 enum class ConnState { Off, Connecting, On }
+
+/** What the rest of the phone uses for internet right now. */
+enum class Internet { Mobile, Wifi, None }
 
 /** [t] is in ms on the monotonic clock of [Controller.now]. */
 class Point(val t: Long, val v: Double)
@@ -31,11 +40,18 @@ data class AppState(
     val status: String = "Nije povezano",
     /** True when [status] explains a failure, not just the current state. */
     val failed: Boolean = false,
+    val internet: Internet = Internet.None,
+    /** The adapter's WiFi was joined by the app, next to mobile data. */
+    val viaApp: Boolean = false,
+    val address: String = "",
+    /** Reconnecting no longer opens the network picker by itself; the user may ask for it. */
+    val canRetryNetwork: Boolean = false,
     val adapter: String = "",
     val voltage: String = "",
     val protocol: String = "",
     val sensors: List<Sensor> = emptyList(),
-    val chosen: Set<String> = emptySet(),
+    /** Sensors the user does not want to follow. Everything the ECU offers is followed by default. */
+    val hidden: Set<String> = emptySet(),
     val codes: Codes? = null,
     val freeze: FreezeFrame? = null,
     /** Text of a running one-off job (reading codes, report...), null when idle. */
@@ -50,7 +66,9 @@ data class AppState(
     val rate: Double = 0.0,
     val message: String? = null,
     val files: List<File> = emptyList(),
-)
+) {
+    val followed: List<Sensor> get() = sensors.filter { it.key !in hidden }
+}
 
 data class ChartData(
     val now: Long = 0,
@@ -67,7 +85,7 @@ class Controller(private val context: Context, private val log: AppLog) {
     private val logDir = File(context.filesDir, "logs").apply { mkdirs() }
 
     private val _state = MutableStateFlow(
-        AppState(chosen = prefs.getStringSet("chosen", null)?.toSet() ?: Sensors.defaultKeys)
+        AppState(hidden = prefs.getStringSet("hidden", null)?.toSet() ?: emptySet())
     )
     val state: StateFlow<AppState> = _state.asStateFlow()
 
@@ -78,13 +96,35 @@ class Controller(private val context: Context, private val log: AppLog) {
     private val _frozen = MutableStateFlow<ChartData?>(null)
     val frozen: StateFlow<ChartData?> = _frozen.asStateFlow()
 
+    // Advanced settings; nobody has to touch them when the search works.
+    var manual: Boolean
+        get() = prefs.getBoolean("manual", false)
+        set(v) = prefs.edit { putBoolean("manual", v) }
     var host: String
         get() = prefs.getString("host", "192.168.0.10")!!
         set(v) = prefs.edit { putString("host", v) }
     var port: Int
-        get() = prefs.getInt("port", 35000)
+        get() = prefs.getInt("port", AdapterSearch.PORT)
         set(v) = prefs.edit { putInt("port", v) }
+    var ssid: String
+        get() = prefs.getString("ssid", "")!!
+        set(v) = prefs.edit { putString("ssid", v) }
+    var password: String
+        get() = prefs.getString("password", "")!!
+        set(v) = prefs.edit { putString("password", v) }
 
+    /** Always join through the app, even when the phone is already on the adapter's WiFi. */
+    var alwaysViaApp: Boolean
+        get() = prefs.getBoolean("viaApp", false)
+        set(v) = prefs.edit { putBoolean("viaApp", v) }
+    private var lastHost: String?
+        get() = prefs.getString("lastHost", null)
+        set(v) = prefs.edit { putString("lastHost", v) }
+
+    @Volatile private var net: AdapterNetwork? = null
+
+    /** How many more times Android's network picker may pop up by itself during one outage. */
+    @Volatile private var asksLeft = 0
     @Volatile private var link: Link? = null
     @Volatile private var session: ObdSession? = null
     @Volatile private var writer: LogWriter? = null
@@ -93,6 +133,28 @@ class Controller(private val context: Context, private val log: AppLog) {
 
     init {
         refreshFiles()
+        watchInternet()
+    }
+
+    private fun watchInternet() {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, c: NetworkCapabilities) = set(
+                when {
+                    !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> Internet.None
+                    c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Internet.Mobile
+                    else -> Internet.Wifi
+                }
+            )
+
+            override fun onLost(network: Network) = set(Internet.None)
+
+            private fun set(i: Internet) {
+                if (_state.value.internet == i) return
+                _state.update { it.copy(internet = i) }
+                log.line("Internet telefona: $i")
+            }
+        })
     }
 
     // ---------- connection ----------
@@ -100,34 +162,155 @@ class Controller(private val context: Context, private val log: AppLog) {
     fun connect(demo: Boolean) {
         if (_state.value.conn != ConnState.Off) return
         _state.update { it.copy(conn = ConnState.Connecting, demo = demo, failed = false, status = "Povezujem…") }
-        log.line("Povezivanje: ${if (demo) "DEMO" else "$host:$port"}")
+        log.line("Povezivanje: ${if (demo) "DEMO" else if (manual) "ručno $host:$port" else "automatski"}, internet: ${_state.value.internet}")
         connectJob = scope.launch {
             try {
-                open(demo)
+                open(demo, prompt = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (!isActive) return@launch // the user gave up; disconnect() takes care of the rest
                 log.error("pri povezivanju", e)
                 closeLink()
+                releaseNet()
                 _state.update { it.copy(conn = ConnState.Off, failed = true, status = e.message ?: "Povezivanje nije uspelo.") }
             }
         }
     }
 
-    private suspend fun open(demo: Boolean) {
+    /** [prompt]: the user pressed Connect. Otherwise this is a reconnect, which must not pester. */
+    private suspend fun open(demo: Boolean, prompt: Boolean) {
         closeLink()
-        val l = if (demo) DemoLink(engineRunning = { _state.value.monitoring }) else WifiLink.open(context, host, port, log::line)
+        val l = if (demo) DemoLink(engineRunning = { _state.value.monitoring }) else openAdapter(prompt)
         link = l
+        currentCoroutineContext().ensureActive()
+        net?.onLost = {
+            log.line("WiFi adaptera je nestao")
+            l.close() // unblocks a pending read
+            // With nothing running, nobody else would notice.
+            val st = _state.value
+            if (st.conn == ConnState.On && !st.monitoring && st.busy == null && link === l) {
+                closeLink()
+                releaseNet()
+                _state.update { it.copy(conn = ConnState.Off, failed = true, status = WIFI_GONE) }
+            }
+        }
         val s = ObdSession.open(Elm(l, ::onLine)) { msg -> _state.update { it.copy(status = msg) } }
         currentCoroutineContext().ensureActive()
         session = s
+        if (net?.viaApp == true) asksLeft = 2
         log.line("Povezano: ${s.adapter}, ${s.protocol}, PID: ${s.supported.joinToString(" ") { "%02X".format(it) }}")
         _state.update {
             it.copy(
                 conn = ConnState.On, failed = false, status = if (demo) "Povezano (DEMO)" else "Povezano",
+                viaApp = !demo && net?.viaApp == true, canRetryNetwork = false,
                 adapter = s.adapter, voltage = s.voltage, protocol = s.protocol, sensors = s.sensors,
             )
+        }
+    }
+
+    private suspend fun openAdapter(prompt: Boolean): Link {
+        net?.takeIf { !it.lost }?.let { n ->
+            find(n)?.let { return it }
+            // Keep the network: the adapter may only be restarting, and asking again would bother the user.
+            if (n.viaApp) throw IOException("WiFi adaptera je tu, ali adapter ne odgovara.")
+        }
+        releaseNet()
+        var homeWifi = false
+        var joined = false
+        val canAsk = Build.VERSION.SDK_INT >= 29
+        // When reconnecting, a WiFi the phone rejoined by itself is the quietest way back.
+        if (!(canAsk && alwaysViaApp && prompt)) {
+            status("Tražim WiFi…")
+            AdapterNetwork.joined(context)?.let { n ->
+                net = n
+                joined = true
+                homeWifi = n.hasInternet
+                log.line("WiFi na koji je telefon povezan: ${describe(n)}")
+                find(n)?.let { return it }
+                releaseNet()
+            }
+        }
+        if (canAsk && (prompt || asksLeft > 0)) {
+            if (!context.getSystemService(WifiManager::class.java).isWifiEnabled)
+                throw IOException("WiFi na telefonu je isključen. Uključi ga i pokušaj ponovo.")
+            if (!prompt) asksLeft--
+            status("Izaberi mrežu adaptera u prozoru koji otvara Android…")
+            log.line("Tražim od Androida WiFi adaptera (${if (ssid.isEmpty()) "ime sadrži OBD" else "ime zadato"})")
+            val n = AdapterNetwork.ask(context, ssid, password) ?: throw IOException(
+                "WiFi adaptera nije izabran ili nije pronađen. Proveri da je kontakt uključen. " +
+                    "Ako ime mreže ne sadrži „OBD“, upiši ga pod Napredno."
+            )
+            net = n
+            log.line("WiFi dobijen kroz aplikaciju: ${describe(n)}")
+            find(n)?.let { return it }
+            releaseNet()
+            throw IOException("Povezan si na WiFi, ali na njemu nema ELM327 adaptera. Ako znaš adresu, upiši je pod Napredno.")
+        }
+        throw IOException(
+            when {
+                !joined -> "Telefon nije povezan na WiFi adaptera."
+                homeWifi -> "Ovo izgleda kao kućni WiFi, jer ima internet. Poveži se na WiFi adaptera."
+                else -> "Adapter nije pronađen na ovom WiFi-ju. Proveri kontakt i da je Car Scanner ugašen."
+            }
+        )
+    }
+
+    private fun describe(n: AdapterNetwork) =
+        "adresa ${n.subnets().joinToString { "${it.first}/${it.second}" }}, ruter ${n.routers().joinToString()}, internet ${if (n.hasInternet) "da" else "ne"}"
+
+    /** The link is kept open: some adapters do not accept a second connection right away. */
+    private suspend fun find(n: AdapterNetwork): Link? {
+        val places = if (manual) listOf(host to port)
+        else AdapterSearch.candidates(lastHost, n.routers(), n.subnets()).map { it to AdapterSearch.PORT }
+        if (places.isEmpty()) log.line("Nema adresa za probu na ovoj mreži")
+        for ((h, p) in places) {
+            currentCoroutineContext().ensureActive()
+            status("Tražim adapter na $h…")
+            var l: Link? = null
+            try {
+                l = n.dial(h, p, if (manual) 6000 else 2000)
+                if (AdapterSearch.answersLikeElm(l)) {
+                    log.line("Adapter pronađen: $h:$p")
+                    lastHost = h
+                    _state.update { it.copy(address = "$h:$p") }
+                    return l
+                }
+                log.line("$h:$p se javlja, ali ne kao ELM327")
+            } catch (e: IOException) {
+                log.line("$h:$p: ${e.message}")
+            }
+            l?.close()
+        }
+        return null
+    }
+
+    private fun explain(e: Exception) = when {
+        net?.lost == true -> WIFI_GONE
+        e is SocketException -> "Veza sa adapterom je prekinuta."
+        else -> e.message ?: "Greška u vezi."
+    }
+
+    private fun status(text: String) = _state.update { it.copy(status = text) }
+
+    /** The user asks for the network picker again after the automatic attempts were used up. */
+    fun retryNetwork() {
+        asksLeft = 1
+        _state.update { it.copy(canRetryNetwork = false) }
+    }
+
+    private fun releaseNet() {
+        net?.release()
+        net = null
+    }
+
+    /** Leaves the adapter's WiFi as joined in the settings and joins it again next to mobile data. */
+    fun switchToBoth() {
+        if (_state.value.monitoring || _state.value.busy != null) return
+        alwaysViaApp = true
+        scope.launch {
+            disconnectNow()
+            connect(demo = false)
         }
     }
 
@@ -144,20 +327,24 @@ class Controller(private val context: Context, private val log: AppLog) {
 
     fun disconnect() {
         log.line("Prekid na zahtev korisnika")
-        scope.launch {
-            stopRecording()
-            monitorJob?.cancel()
-            connectJob?.cancel()
-            closeLink() // unblocks a pending read
-            monitorJob?.join()
-            connectJob?.join()
-            closeLink() // in case a connection was just being made
-            _state.update {
-                it.copy(
-                    conn = ConnState.Off, failed = false, status = "Nije povezano", monitoring = false, sensors = emptyList(),
-                    codes = null, freeze = null, rate = 0.0,
-                )
-            }
+        scope.launch { disconnectNow() }
+    }
+
+    private suspend fun disconnectNow() {
+        asksLeft = 0
+        stopRecording()
+        monitorJob?.cancel()
+        connectJob?.cancel()
+        closeLink() // unblocks a pending read
+        monitorJob?.join()
+        connectJob?.join()
+        closeLink() // in case a connection was just being made
+        releaseNet()
+        _state.update {
+            it.copy(
+                conn = ConnState.Off, failed = false, status = "Nije povezano", monitoring = false, sensors = emptyList(),
+                codes = null, freeze = null, rate = 0.0, viaApp = false, canRetryNetwork = false,
+            )
         }
     }
 
@@ -176,13 +363,18 @@ class Controller(private val context: Context, private val log: AppLog) {
             } catch (e: StorageException) {
                 log.error("pri čuvanju fajla", e)
                 say(e.message!!)
+            } catch (e: RefusedException) {
+                log.line("Odbijeno: ${e.message}")
+                say(e.message!!)
             } catch (e: Exception) {
                 log.error("tokom posla: $text", e)
-                say(e.message ?: "Greška u vezi.")
+                val text = explain(e)
+                say(text)
                 // While monitoring, the monitor loop notices the broken link itself and reconnects.
                 if (!_state.value.monitoring && session === s) {
                     closeLink()
-                    _state.update { it.copy(conn = ConnState.Off, failed = true, status = e.message ?: "Veza je prekinuta.") }
+                    releaseNet()
+                    _state.update { it.copy(conn = ConnState.Off, failed = true, status = text) }
                 }
             } finally {
                 _state.update { it.copy(busy = null) }
@@ -205,10 +397,24 @@ class Controller(private val context: Context, private val log: AppLog) {
         say("Sačuvano: ${f.name}")
     }
 
+    /** Reads manufacturer blocks; see [ObdSession.scanManufacturer]. */
+    fun scanManufacturer() = job("Ispitujem Fiat podatke…") { s ->
+        if (_state.value.monitoring) {
+            say("Prvo zaustavi praćenje.")
+            return@job
+        }
+        val title = "StiloDiag ${BuildConfig.VERSION_NAME} - fiat-ispitivanje" + if (_state.value.demo) " - DEMO, NIJE SA AUTA" else ""
+        val f = saveText("fiat-ispitivanje", s.scanManufacturer(title, ::progress))
+        say("Sačuvano: ${f.name}")
+    }
+
     private suspend fun saveReport(s: ObdSession, kind: String, full: Boolean): File {
         val title = "StiloDiag ${BuildConfig.VERSION_NAME} - $kind" +
             if (_state.value.demo) " - DEMO, NIJE SA AUTA" else ""
-        val text = s.buildReport(title, full, ::progress)
+        return saveText(kind, s.buildReport(title, full, ::progress))
+    }
+
+    private fun saveText(kind: String, text: String): File {
         val file = newFile(kind, "txt")
         try {
             file.writeText(text)
@@ -259,9 +465,13 @@ class Controller(private val context: Context, private val log: AppLog) {
 
     // ---------- monitoring and recording ----------
 
-    fun choose(key: String, on: Boolean) {
-        _state.update { it.copy(chosen = if (on) it.chosen + key else it.chosen - key) }
-        prefs.edit { putStringSet("chosen", _state.value.chosen) }
+    fun choose(key: String, on: Boolean) = hide { if (on) it.hidden - key else it.hidden + key }
+    fun followAll() = hide { st -> st.hidden - st.sensors.map { it.key }.toSet() }
+    fun followTurbo() = hide { st -> st.hidden + st.sensors.map { it.key } - Sensors.turboKeys }
+
+    private fun hide(change: (AppState) -> Set<String>) {
+        _state.update { it.copy(hidden = change(it)) }
+        prefs.edit { putStringSet("hidden", _state.value.hidden) }
     }
 
     private val history = HashMap<String, ArrayDeque<Point>>()
@@ -298,7 +508,7 @@ class Controller(private val context: Context, private val log: AppLog) {
                     val s = session ?: throw IOException("Nema veze.")
                     Monitor(
                         s,
-                        sensors = { _state.value.let { st -> s.sensors.filter { it.key in st.chosen } } },
+                        sensors = { _state.value.hidden.let { h -> s.sensors.filter { it.key !in h } } },
                         onSample = ::onSample,
                         onMiss = { sensor, raw -> record { it.miss(sensor, raw) } },
                         onEvent = { onEvent(it) },
@@ -310,7 +520,7 @@ class Controller(private val context: Context, private val log: AppLog) {
                 } catch (e: Exception) {
                     if (!isActive) break
                     log.error("tokom praćenja", e)
-                    onEvent("Veza prekinuta: ${e.message}")
+                    onEvent("Veza prekinuta: ${explain(e)}")
                     reconnect()
                 }
             }
@@ -324,7 +534,7 @@ class Controller(private val context: Context, private val log: AppLog) {
             _state.update { it.copy(conn = ConnState.Connecting, status = "Veza prekinuta, ponovo povezujem…", rate = 0.0) }
             delay(waitMs)
             try {
-                open(_state.value.demo)
+                open(_state.value.demo, prompt = false)
                 onEvent("Veza ponovo uspostavljena")
                 return
             } catch (e: CancellationException) {
@@ -333,6 +543,7 @@ class Controller(private val context: Context, private val log: AppLog) {
                 currentCoroutineContext().ensureActive()
                 log.error("pri ponovnom povezivanju", e)
                 onEvent("Ponovno povezivanje nije uspelo: ${e.message}", mark = false)
+                if (!_state.value.demo && Build.VERSION.SDK_INT >= 29 && asksLeft == 0) _state.update { it.copy(canRetryNetwork = true) }
                 waitMs = (waitMs * 2).coerceAtMost(10_000)
             }
         }
@@ -418,7 +629,7 @@ class Controller(private val context: Context, private val log: AppLog) {
                     "adapter" to s.adapter,
                     "protocol" to s.protocol,
                     "supported_pids" to s.supported.joinToString(" ") { "%02X".format(it) },
-                    "chosen" to st.sensors.filter { it.key in st.chosen }.joinToString(" ") { it.key },
+                    "chosen" to st.followed.joinToString(" ") { it.key },
                     "note" to "Greske se proveravaju na oko 10 s, a ECU ih moze upisati i kasnije nego sto su nastale.",
                 ),
             )
@@ -492,6 +703,7 @@ class Controller(private val context: Context, private val log: AppLog) {
 
     companion object {
         const val WINDOW_MS = 60_000L
+        private const val WIFI_GONE = "WiFi adaptera je nestao. Proveri kontakt i poveži se ponovo."
         fun now() = System.nanoTime() / 1_000_000
     }
 }

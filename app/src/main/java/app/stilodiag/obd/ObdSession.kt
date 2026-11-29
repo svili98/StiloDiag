@@ -16,6 +16,9 @@ data class FreezeFrame(val code: String?, val values: List<Pair<String, String>>
 /** [value] is null when there was no usable answer; [raw] then says what came instead. */
 class Reading(val value: Double?, val raw: String)
 
+/** The app itself refused to do something; the link is fine. */
+class RefusedException(message: String) : Exception(message)
+
 sealed interface ClearResult {
     data class Done(val after: Codes) : ClearResult
     data class Refused(val reason: String) : ClearResult
@@ -29,21 +32,27 @@ class ObdSession private constructor(
     val isCan: Boolean,
     val headerSample: String,
     val supported: Set<Int>,
+    /** Everything this car really offers, plus the adapter voltage. */
+    val sensors: List<Sensor>,
+    /** "1" when the adapter answers sooner if told to expect one reply, see [measureSuffix]. */
+    private val suffix: String,
 ) {
-    /** Sensors this car really offers, plus the adapter voltage. */
-    val sensors: List<Sensor> =
-        Sensors.all.filter { it.pid in supported } +
-            (if (parseVolts(voltage) != null) listOf(Sensors.adapterVoltage) else emptyList())
+    val quickReplies get() = suffix.isNotEmpty()
 
-    suspend fun read(s: Sensor): Reading {
-        if (s.pid < 0) {
+    suspend fun read(s: Sensor): Reading = read(s.pid, listOf(s)).single().second
+
+    /** All [wanted] sensors must belong to [pid]; they are read with one request. */
+    suspend fun read(pid: Int, wanted: List<Sensor>): List<Pair<Sensor, Reading>> {
+        if (pid == Sensors.adapterVoltage.pid) {
             val r = elm.send("ATRV", 2000)
-            return Reading(parseVolts(r.oneLine), r.explain())
+            return wanted.map { it to Reading(parseVolts(r.oneLine), r.explain()) }
         }
-        val r = elm.send("01%02X".format(s.pid), 2500)
-        val d = r.data(0x41, s.pid)
-        if (d == null || d.size < s.bytes) return Reading(null, r.explain())
-        return Reading(s.decode(d), d.joinToString("") { "%02X".format(it) })
+        // Long answers may come in several messages, so the count is only given for short ones.
+        val short = wanted.all { it.bytes in 1..4 && it.maskBit < 0 }
+        val r = elm.send("01%02X".format(pid) + if (short) suffix else "", 2500)
+        val d = r.data(0x41, pid) ?: return wanted.map { it to Reading(null, r.explain()) }
+        val raw = d.joinToString("") { "%02X".format(it) }
+        return wanted.map { it to Reading(it.value(d), raw) }
     }
 
     private fun ElmReply.explain() =
@@ -101,6 +110,8 @@ class ObdSession private constructor(
         appendLine("Freeze frame:    ${ff.code ?: ff.note}")
         ff.values.forEach { appendLine("  ${it.first}: ${it.second}") }
         appendLine()
+        appendLine("Zadati/stvarni pritisak turbine: ${if (sensors.any { it.key == "70.z" }) "dostupno" else "ECU ih ne daje preko standardnog OBD-a"}")
+        appendLine("Položaj aktuatora turbine: ${if (sensors.any { it.key == "71.s" }) "dostupno" else "ECU ga ne daje preko standardnog OBD-a"}")
         appendLine("Podržani PID-ovi (${supported.size}):")
         for (pid in supported.sorted()) {
             progress("Čitam PID %02X…".format(pid))
@@ -122,12 +133,85 @@ class ObdSession private constructor(
                 val t0 = System.nanoTime()
                 repeat(8) { fast.forEach { p -> if (elm.send("01%02X".format(p), 2500).data(0x41, p) != null) good++ } }
                 val s = (System.nanoTime() - t0) / 1e9
-                appendLine("Brzina: %.1f PID/s (%d od %d uspešno)".format(java.util.Locale.ROOT, good / s, good, fast.size * 8))
+                appendLine("Skraćeno čekanje odgovora: ${if (quickReplies) "da" else "ne"}")
+            appendLine("Brzina: %.1f PID/s (%d od %d uspešno)".format(java.util.Locale.ROOT, good / s, good, fast.size * 8))
             }
         }
         appendLine()
         appendLine("===== Sirova komunikacija =====")
         elm.transcript().forEach { appendLine(it) }
+    }
+
+    /**
+     * Asks the engine ECU for every KWP2000 manufacturer block (service 21) and reads the ones that
+     * exist a few times, next to RPM and MAP, so their meaning can be worked out later. Reads only:
+     * no diagnostic session is opened, nothing is written or actuated.
+     */
+    suspend fun scanManufacturer(title: String, progress: (String) -> Unit = {}): String {
+        if (isCan) return "$title\nECU je na CAN mreži; ovo ispitivanje je za K-liniju (KWP2000).\n"
+        Sensors.of(0x0D)?.takeIf { 0x0D in supported }?.let {
+            val v = read(it).value
+            if (v != null && v > 0) throw RefusedException("Auto se kreće. Ispitivanje se radi samo u mestu.")
+        }
+        val address = headerSample.replace(" ", "").drop(4).take(2).toIntOrNull(16) ?: 0x10
+        val original = protocol.substringAfterLast('[').dropLast(1).last()
+        val text = StringBuilder("$title\nVreme: ${LocalDateTime.now().format(stamp)}\nAdapter: $adapter\nProtokol: $protocol\nSa zaglavljem: $headerSample\n")
+        text.appendLine("Adresa ECU-a: %02X".format(address))
+        try {
+            if (original != '4' && original != '5') elm.send("ATSP5")
+            elm.send("ATAL")
+            elm.setPhysicalAddress(address)
+            val found = mutableListOf<Int>()
+            val refused = sortedMapOf<String, Int>()
+            var silent = 0
+            for (id in 0..0xFF) {
+                progress("Fiat podaci: blok %02X od FF, nađeno ${found.size}".format(id))
+                val r = elm.readLocalId(id)
+                val d = r.data(0x61, id)
+                val no = r.messages.firstOrNull { it.size >= 3 && it[0] == 0x7F && it[1] == 0x21 }
+                when {
+                    d != null -> {
+                        found += id
+                        text.appendLine("21%02X (${d.size} B): %s".format(id, hex(d)))
+                    }
+                    no != null -> "%02X".format(no[2]).let { refused[it] = (refused[it] ?: 0) + 1 }
+                    else -> silent++
+                }
+                // An ECU that speaks this at all at least says no.
+                if (id == 15 && found.isEmpty() && refused.isEmpty()) {
+                    text.appendLine("Posle 16 blokova ECU nije ništa odgovorio (${r.oneLine}), ispitivanje prekinuto.")
+                    break
+                }
+            }
+            text.appendLine("Nađeno blokova: ${found.size}; odbijeno: $refused; bez odgovora: $silent")
+            if (found.isNotEmpty()) repeat(5) { n ->
+                text.appendLine().appendLine("--- krug ${n + 1}, ${LocalDateTime.now().format(stamp)}")
+                for (pid in listOf("010C", "010B", "0104", "0149")) {
+                    val r = elm.send(pid, 2500)
+                    text.appendLine("$pid: ${r.oneLine}")
+                }
+                for (id in found) {
+                    progress("Fiat podaci: krug ${n + 1} od 5, blok %02X".format(id))
+                    val d = elm.readLocalId(id).data(0x61, id)
+                    text.appendLine("21%02X: %s".format(id, d?.let(::hex) ?: "bez odgovora"))
+                }
+            }
+        } finally {
+            progress("Vraćam adapter na OBD…")
+            restore(original)
+        }
+        text.appendLine().appendLine("===== Sirova komunikacija =====")
+        elm.transcript().forEach { text.appendLine(it) }
+        return Elm.maskVin(text.toString())
+    }
+
+    private fun hex(d: IntArray) = d.joinToString("") { "%02X".format(it) }
+
+    /** Full reset, as single settings cannot all be taken back one by one on every clone. */
+    private suspend fun restore(protocolDigit: Char) {
+        elm.send("ATZ", 4000)
+        for (c in listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATAT1", "ATSP$protocolDigit")) elm.send(c)
+        elm.send("0100", 20000)
     }
 
     companion object {
@@ -153,6 +237,7 @@ class ObdSession private constructor(
             // Automatic first, then the likely protocols by hand, as clones often fail at auto.
             var last = ""
             var ok = false
+            var answering = 0
             for (p in "054361") {
                 progress(if (p == '0') "Tražim ECU…" else "Tražim ECU (protokol $p)…")
                 elm.send("ATSP$p")
@@ -160,6 +245,7 @@ class ObdSession private constructor(
                 last = r.oneLine
                 if ((r.data(0x41, 0x00)?.size ?: 0) >= 4) {
                     ok = true
+                    answering = r.messages.count { it.size > 1 && it[0] == 0x41 && it[1] == 0x00 }
                     break
                 }
             }
@@ -173,7 +259,29 @@ class ObdSession private constructor(
             elm.send("ATH0")
             progress("Čitam listu podataka…")
             val supported = readSupported(elm, "01", "")
-            return ObdSession(elm, id.oneLine, volts.oneLine, "$dp [$dpn]", isCan, header, supported)
+            val samples = supported.filter(Sensors::needsSample)
+                .mapNotNull { pid -> elm.send("01%02X".format(pid)).data(0x41, pid)?.let { pid to it } }.toMap()
+            val sensors = Sensors.available(supported, samples, parseVolts(volts.oneLine) != null)
+            val suffix = if (answering == 1 && 0x0C in supported) measureSuffix(elm) else ""
+            return ObdSession(elm, id.oneLine, volts.oneLine, "$dp [$dpn]", isCan, header, supported, sensors, suffix)
+        }
+
+        /**
+         * "010C1" tells the adapter to stop waiting after one reply, which can double the speed.
+         * Some clones do not know it, so it is used only if it works every time and is really faster.
+         */
+        private suspend fun measureSuffix(elm: Elm): String {
+            elm.send("010C") // settles the adaptive timing first
+            var plain = 0L
+            var quick = 0L
+            repeat(4) {
+                val a = elm.send("010C", 2500)
+                val b = elm.send("010C1", 2500)
+                if (a.data(0x41, 0x0C) == null || b.data(0x41, 0x0C) == null) return ""
+                plain += a.elapsedMs
+                quick += b.elapsedMs
+            }
+            return if (quick * 10 < plain * 9) "1" else ""
         }
 
         private suspend fun readSupported(elm: Elm, mode: String, frame: String): Set<Int> {

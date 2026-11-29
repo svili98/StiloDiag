@@ -9,7 +9,19 @@ Podaci daju tragove; uzrok se potvrđuje fizičkim merenjem.
 - **Logovi**: deljenje i čuvanje na telefon
 
 Jedina komanda koja nešto menja u autu je OBD Mode 04 (brisanje grešaka). Sve ostale
-su ograničene na čitanje u `Elm.kt`. VIN se ne čita.
+su ograničene na čitanje u `Elm.kt`. VIN se ne traži.
+
+## Veza
+
+Adresa adaptera se traži sama (`AdapterSearch.kt`): poslednja koja je radila, ruter WiFi mreže i nekoliko čestih adresa,
+samo u podmreži tog WiFi-ja i samo na portu 35000. Samo utičnice aplikacije idu preko WiFi-ja adaptera; ostatak telefona
+koristi svoju podrazumevanu mrežu. Na Androidu 10+ aplikacija može sama da zatraži WiFi adaptera kao lokalnu mrežu (`AdapterNetwork.kt`).
+
+## Parametri
+
+Prati se sve što ECU daje: tabela u `Sensors.kt`, a nepoznati PID-ovi kao sirovi bajtovi. Najvažniji se čitaju u svakom krugu.
+„Ispitaj Fiat podatke“ čita KWP2000 blokove (servis 21) radi otkrivanja zadatog pritiska i položaja aktuatora. Samo čitanje,
+bez otvaranja dijagnostičke sesije; VIN se u zapisu prikriva.
 
 ## Log
 

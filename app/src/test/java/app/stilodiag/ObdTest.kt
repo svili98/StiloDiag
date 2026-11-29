@@ -50,7 +50,7 @@ class ObdTest {
         for (can in listOf(false, true)) {
             val s = ObdSession.open(Elm(DemoLink(replyMs = 1, can = can)))
             assertEquals(can, s.isCan)
-            assertEquals(setOf(0x01, 0x04, 0x05, 0x0B, 0x0C, 0x0D, 0x0F, 0x10, 0x11, 0x1C, 0x21), s.supported)
+            assertEquals(setOf(0x01, 0x04, 0x05, 0x0B, 0x0C, 0x0D, 0x0F, 0x10, 0x11, 0x1C, 0x21, 0x33, 0x49, 0x70, 0x71), s.supported)
             assertEquals(listOf("P0046"), s.readCodes().stored)
             assertEquals(emptyList<String>(), s.readCodes().pending)
             val ff = s.readFreezeFrame()
@@ -162,6 +162,111 @@ class ObdTest {
         }
         assertEquals(6, lines.count { it.first.contains("> 0100") && it.first.contains("UNABLE TO CONNECT") && !it.second })
         assertTrue(lines.any { it.first.contains("> ATZ") && it.second })
+    }
+
+    private fun value(key: String, vararg d: Int) = Sensors.all.single { it.key == key }.value(d)
+
+    @Test fun commandedAndActualDecode() {
+        // 0x1400 * 0.03125 = 160 kPa commanded, 0x1380 = 156 kPa actual
+        val p70 = intArrayOf(0x03, 0x14, 0x00, 0x13, 0x80, 0, 0, 0, 0, 0)
+        assertEquals(160.0, value("70.z", *p70)!!, 0.0)
+        assertEquals(156.0, value("70.s", *p70)!!, 0.0)
+        assertNull("B side is not there", value("70.zb", *p70))
+        val onlyActual = p70.copyOf().also { it[0] = 0x02 }
+        assertNull(value("70.z", *onlyActual))
+        assertEquals(156.0, value("70.s", *onlyActual)!!, 0.0)
+        assertEquals(40.0, value("71.z", 0x03, 102, 51, 0, 0, 0)!!, 0.01)
+        assertEquals(20.0, value("71.s", 0x03, 102, 51, 0, 0, 0)!!, 0.01)
+        assertNull("too short", value("70.s", 0x03, 0x14))
+        assertEquals("70.z", Sensors.all.single { it.key == "70.s" }.pairKey)
+    }
+
+    @Test fun otherDecodes() {
+        assertEquals(-40.0, value("05", 0)!!, 0.0)
+        assertEquals(0.0, value("2D", 128)!!, 0.0)
+        assertEquals(0.0, value("5D", 0x69, 0x00)!!, 0.0)
+        assertEquals(0.0, value("61", 125)!!, 0.0)
+        assertEquals(250000.0, value("6D.s", 3, 0, 0, 0x61, 0xA8)!!, 0.0)
+        assertEquals(1.0, value("44", 0x80, 0)!!, 0.0)
+        assertEquals("keys must be unique", Sensors.all.size, Sensors.all.map { it.key }.toSet().size)
+    }
+
+    @Test fun everythingTheEcuOffersIsFollowed() {
+        val s = Sensors.available(setOf(0x01, 0x0B, 0x0C, 0x1C, 0x33, 0x70, 0xA6), mapOf(0x70 to intArrayOf(2, 0, 0, 0x13, 0x80, 0, 0, 0, 0, 0)), true)
+        assertEquals(setOf("BOOST", "70.s", "0B", "0C", "33", "ATRV", "A6"), s.map { it.key }.toSet())
+        assertEquals(0x010203.toDouble(), s.single { it.key == "A6" }.value(intArrayOf(1, 2, 3))!!, 0.0)
+    }
+
+    @Test fun monitorCoversEverySensorAndKeepsImportantOnesFast() = runBlocking {
+        val counts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        val s = ObdSession.open(Elm(DemoLink(replyMs = 2)))
+        val m = Monitor(s, { s.sensors }, { x, _, _ -> counts.merge(x.key, 1, Int::plus) }, { _, _ -> }, {}, {}, { false })
+        withTimeoutOrNull(9_000) { m.run() }
+        assertEquals(s.sensors.map { it.key }.toSet(), counts.keys.toSet())
+        assertTrue(counts.toString(), counts["70.s"]!! > counts["10"]!! && counts["10"]!! > counts["05"]!!)
+        assertEquals(counts["70.s"], counts["70.z"])
+    }
+
+    @Test fun manufacturerScanReadsOnlyAndHidesVin() = runBlocking {
+        val sent = mutableListOf<String>()
+        val inner = DemoLink(replyMs = 1, engineRunning = { false })
+        val link = object : Link by inner {
+            override fun write(bytes: ByteArray) {
+                sent += String(bytes).trim()
+                inner.write(bytes)
+            }
+        }
+        val s = ObdSession.open(Elm(link))
+        sent.clear()
+        val text = s.scanManufacturer("t")
+        assertTrue(text, text.contains("Nađeno blokova: 2; odbijeno: {12=254}"))
+        assertTrue(text.contains("[VIN]") && !text.contains("5A4641"))
+        assertTrue(text.contains("krug 5"))
+        for (c in sent) assertTrue(c, c.isEmpty() || c.startsWith("AT") || c.startsWith("01") || Regex("21[0-9A-F]{2}").matches(c))
+        assertEquals("back on normal OBD", listOf("P0046"), s.readCodes().stored)
+    }
+
+    @Test fun manufacturerScanRefusedWhileMoving() = runBlocking {
+        val s = ObdSession.open(Elm(DemoLink(replyMs = 1)))
+        try {
+            s.scanManufacturer("t")
+            fail()
+        } catch (_: RefusedException) {
+        }
+    }
+
+    @Test fun searchStaysOnTheWifiSubnet() {
+        val home = listOf("192.168.0.11" to 24)
+        assertEquals(
+            listOf("192.168.0.5", "192.168.0.1", "192.168.0.10"),
+            AdapterSearch.candidates("192.168.0.5", listOf("192.168.0.1", "8.8.8.8"), home),
+        )
+        // a last address from another network is not contacted, nor is the phone itself
+        assertEquals(listOf("192.168.4.1"), AdapterSearch.candidates("192.168.0.10", listOf("192.168.4.1"), listOf("192.168.4.2" to 24)))
+        assertEquals(emptyList<String>(), AdapterSearch.candidates(null, emptyList(), listOf("192.168.0.10" to 24)))
+        assertEquals(emptyList<String>(), AdapterSearch.candidates("192.168.0.10", emptyList(), emptyList()))
+        assertTrue(AdapterSearch.inSubnet("10.0.2.2", "10.0.2.16", 24))
+        assertFalse(AdapterSearch.inSubnet("10.0.3.2", "10.0.2.16", 24))
+        assertFalse(AdapterSearch.inSubnet("nije adresa", "10.0.2.16", 24))
+    }
+
+    @Test fun onlyAnElmIsAccepted() {
+        fun device(answer: String?) = object : Link {
+            var pending: String? = null
+            override fun read(timeoutMs: Int): ByteArray? {
+                if (pending == null) Thread.sleep(timeoutMs.toLong())
+                return pending?.toByteArray().also { pending = null }
+            }
+            override fun write(bytes: ByteArray) {
+                pending = answer
+            }
+            override fun close() {}
+        }
+        assertTrue(AdapterSearch.answersLikeElm(DemoLink(replyMs = 1)))
+        assertTrue(AdapterSearch.answersLikeElm(device("ATI\r\rELM327 v2.1\r\r>")))
+        assertFalse(AdapterSearch.answersLikeElm(device("login: >")))
+        assertFalse(AdapterSearch.answersLikeElm(device("HTTP/1.1 400 Bad Request\r\n")))
+        assertFalse(AdapterSearch.answersLikeElm(device(null)))
     }
 
     @Test fun replyKnowsWhetherItWentWell() {

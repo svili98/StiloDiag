@@ -77,11 +77,19 @@ class Elm(
     /** The only command in the app that changes anything in the car: Mode 04. */
     suspend fun sendClearCodes(): ElmReply = mutex.withLock { exchange("04", 10000) }
 
+    /** KWP2000 to one ECU instead of "whoever answers OBD". Adapter setting only. */
+    suspend fun setPhysicalAddress(address: Int): ElmReply =
+        mutex.withLock { exchange("ATSH81%02XF1".format(address and 0xFF), 2000) }
+
+    /** KWP2000 service 21: reads one manufacturer data block. Reading only; nothing else of KWP2000 can be sent. */
+    suspend fun readLocalId(id: Int): ElmReply = mutex.withLock { exchange("21%02X".format(id and 0xFF), 2500) }
+
     fun transcript(): List<String> = synchronized(transcript) { transcript.toList() }
 
     fun close() = link.close()
 
-    private fun log(line: String, ok: Boolean) {
+    private fun log(text: String, ok: Boolean) {
+        val line = maskVin(text)
         synchronized(transcript) {
             transcript.addLast("${LocalTime.now().format(clock)}  $line")
             while (transcript.size > 2000) transcript.removeFirst()
@@ -147,11 +155,16 @@ class Elm(
 
     companion object {
         private const val RESYNC_MS = 10000
+
+        /** "ZFA" and the 14 characters after it, as hex: a Fiat VIN. Manufacturer blocks may contain it. */
+        private val vin = Regex("5A ?46 ?41(?: ?[0-9A-F]{2}){14}", RegexOption.IGNORE_CASE)
+        fun maskVin(s: String) = vin.replace(s, "[VIN]")
+
         private val clock = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
 
         /** Adapter setup and read-only OBD services. Mode 04, 08 and all others are refused. */
         private val readOnly = Regex(
-            "^AT(Z|I|RV|DP|DPN|E0|L0|S0|H[01]|SP[0-9A]|AT[012])$|^(01|02|09)[0-9A-F]{2,5}$|^(03|07)$"
+            "^AT(Z|I|RV|DP|DPN|E0|L0|S0|AL|H[01]|SP[0-9A]|AT[012])$|^(01|02|09)[0-9A-F]{2,5}$|^(03|07)$"
         )
     }
 }

@@ -4,7 +4,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 
-/** Polls the chosen sensors in a loop. Fast ones every round, slow ones one per 2 seconds. */
+/**
+ * Polls the chosen sensors in a loop. The important ones every round; of the rest, two per round
+ * and one slow one every 2 seconds. So following everything does not slow down what matters.
+ */
 class Monitor(
     private val session: ObdSession,
     private val sensors: () -> List<Sensor>,
@@ -17,34 +20,57 @@ class Monitor(
 ) {
     private fun now() = System.nanoTime() / 1_000_000
 
+    /** Sensors of one PID, read with one request. */
+    private class Group(val pid: Int, val sensors: List<Sensor>) {
+        val rate = sensors.minOf { it.rate }
+    }
+
     suspend fun run() {
         var known: Codes? = null
         var lastCodes = 0L
         var lastSlow = 0L
+        var mediumIndex = 0
         var slowIndex = 0
         var deadRounds = 0
+        var baro: Double? = null
 
         while (true) {
             currentCoroutineContext().ensureActive()
             val chosen = sensors()
-            val (fast, slow) = chosen.partition { it.fast }
-            val round = fast.toMutableList()
-            if (slow.isNotEmpty() && (fast.isEmpty() || lastSlow == 0L || now() - lastSlow > 2000)) {
-                round += slow[slowIndex++ % slow.size]
+            val boost = chosen.firstOrNull { it.pid == Sensors.boost.pid }
+            val groups = chosen.filter { it.pid != Sensors.boost.pid }.groupBy { it.pid }.map { Group(it.key, it.value) }.toMutableList()
+            // Boost is computed, so its two inputs are read even when they are not shown themselves.
+            if (boost != null) for (pid in listOf(0x0B, 0x33))
+                if (groups.none { it.pid == pid }) session.sensors.firstOrNull { it.pid == pid }?.let { groups += Group(pid, listOf(it)) }
+
+            val high = groups.filter { it.rate == Rate.High }
+            val medium = groups.filter { it.rate == Rate.Medium }
+            val low = groups.filter { it.rate == Rate.Low }
+            val round = high.toMutableList()
+            repeat(minOf(2, medium.size)) { round += medium[mediumIndex++ % medium.size] }
+            val needBaro = boost != null && baro == null
+            if (low.isNotEmpty() && (round.isEmpty() || lastSlow == 0L || now() - lastSlow > 2000 || needBaro)) {
+                round += low.firstOrNull { needBaro && it.pid == 0x33 } ?: low[slowIndex++ % low.size]
                 lastSlow = now()
             }
 
             var asked = 0
             var answered = 0
-            for (s in round) {
-                val r = session.read(s)
-                if (s.pid >= 0) {
+            for (g in round) {
+                val results = session.read(g.pid, g.sensors)
+                if (g.pid >= 0) {
                     asked++
-                    if (r.value != null) answered++
+                    if (results.any { it.second.value != null }) answered++
                 }
-                // Once the ECU is known to be silent, one event says it all.
-                if (r.value != null) onSample(s, r.value, r.raw)
-                else if (deadRounds < 3) onMiss(s, r.raw)
+                for ((s, r) in results) {
+                    // Once the ECU is known to be silent, one event says it all.
+                    if (r.value != null) onSample(s, r.value, r.raw)
+                    else if (deadRounds < 3) onMiss(s, r.raw)
+                    if (s.pid == 0x33 && r.value != null) baro = r.value
+                    val b = baro
+                    if (boost != null && s.pid == 0x0B && r.value != null && b != null)
+                        onSample(boost, r.value - b, "")
+                }
             }
             // Adapter voltage keeps answering with the ignition off, so it does not count here.
             if (asked > 0) {

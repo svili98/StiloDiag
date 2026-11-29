@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -16,6 +17,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -23,6 +25,8 @@ import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
@@ -42,6 +46,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -238,10 +243,10 @@ private fun Confirm(title: String, text: String, action: String, onDismiss: () -
 
 @Composable
 private fun LinkScreen(c: Controller, st: AppState) = Page {
-    var host by rememberSaveable { mutableStateOf(c.host) }
-    var port by rememberSaveable { mutableStateOf(c.port.toString()) }
+    val context = LocalContext.current
+    val form = rememberAdvancedForm(c)
     var confirm by rememberSaveable { mutableStateOf(false) }
-    val portNumber = port.toIntOrNull()?.takeIf { it in 1..65535 }
+    var confirmScan by rememberSaveable { mutableStateOf(false) }
 
     Title("Veza sa adapterom")
     if (st.failed) Surface(
@@ -261,29 +266,36 @@ private fun LinkScreen(c: Controller, st: AppState) = Page {
     if (st.conn == ConnState.Connecting) LinearProgressIndicator(Modifier.fillMaxWidth())
 
     if (st.conn == ConnState.Off) {
-        OutlinedTextField(host, { host = it.trim() }, label = { Text("IP adresa") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(
-            port, { port = it.trim() }, label = { Text("Port") }, singleLine = true, isError = portNumber == null,
-            supportingText = if (portNumber == null) ({ Text("Broj od 1 do 65535") }) else null,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth(),
-        )
+        Step(1, "Uključi kontakt. Ugasi Car Scanner ako je pokrenut.")
+        if (Build.VERSION.SDK_INT >= 29) {
+            Step(2, "Uključi WiFi na telefonu. Mobilni podaci mogu da ostanu uključeni.")
+            Step(3, "Klikni Poveži. Ako Android ponudi mreže, izaberi onu od adaptera.")
+        } else {
+            Step(2, "U WiFi podešavanjima poveži telefon na mrežu adaptera.")
+            Step(3, "Klikni Poveži.")
+        }
         Button(
             onClick = {
-                c.host = host
-                c.port = portNumber!!
+                form.save(c)
                 c.connect(demo = false)
             },
-            enabled = host.isNotEmpty() && portNumber != null,
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("Poveži") }
+            enabled = form.valid,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+        ) { Text("Poveži", style = MaterialTheme.typography.titleMedium) }
         OutlinedButton(onClick = { c.connect(demo = true) }, Modifier.fillMaxWidth()) { Text("Demo bez auta") }
-        Muted("Pre povezivanja: uključi kontakt, poveži telefon na WiFi adaptera i ugasi Car Scanner.")
+        TextButton(onClick = { openSettings(context, Settings.ACTION_WIFI_SETTINGS) }) { Text("Otvori WiFi podešavanja") }
+        Advanced(form)
     } else {
         if (st.conn == ConnState.On) {
+            Field("Internet", internetText(st))
+            if (!st.demo && st.internet == Internet.None) NoInternet(c, st)
+            if (!st.demo) Field("Adresa adaptera", st.address)
             Field("Adapter", st.adapter)
             Field("Napon (utičnica)", st.voltage)
             Field("Protokol", st.protocol)
             Field("Dostupno za praćenje", "${st.sensors.size} parametara")
+            Field("Pritisak: zadato/stvarno", if (st.sensors.any { it.key == "70.z" }) "dostupno" else "ECU ne daje standardno")
+            Field("Položaj aktuatora", if (st.sensors.any { it.key == "71.s" }) "dostupno" else "ECU ne daje standardno")
             Button(onClick = c::makeReport, enabled = st.busy == null && !st.monitoring, modifier = Modifier.fillMaxWidth()) {
                 Text("Napravi izveštaj o autu")
             }
@@ -292,19 +304,159 @@ private fun LinkScreen(c: Controller, st: AppState) = Page {
                 else "Izveštaj sadrži greške, freeze frame, sve što ECU podržava i sirovu komunikaciju. Pojavi se u Logovima."
             )
         }
+        if (st.conn == ConnState.On) {
+            OutlinedButton(onClick = { confirmScan = true }, Modifier.fillMaxWidth(), enabled = st.busy == null && !st.monitoring) {
+                Text("Ispitaj Fiat podatke")
+            }
+            Muted("Traži podatke koje standardni OBD ne daje, na primer zadati pritisak. Samo čita.")
+        }
         OutlinedButton(onClick = { if (st.recording != null) confirm = true else c.disconnect() }, Modifier.fillMaxWidth()) {
             Text(if (st.conn == ConnState.On) "Prekini vezu" else "Odustani")
         }
     }
-    val context = LocalContext.current
     HorizontalDivider()
     OutlinedButton(onClick = { c.exportDiary()?.let { share(context, it) } }, Modifier.fillMaxWidth()) { Text("Pošalji dnevnik") }
     Muted("Dnevnik beleži povezivanje, komande i greške, i kad veza ne uspe. Ostaje na telefonu dok ga ne pošalješ.")
 
+    if (confirmScan && st.conn == ConnState.On) AlertDialog(
+        onDismissRequest = { confirmScan = false },
+        title = { Text("Ispitati Fiat podatke?") },
+        text = {
+            Text(
+                "Auto mora da stoji, po mogućstvu sa upaljenim motorom na leru. Traje nekoliko minuta.\n\n" +
+                    "Aplikacija šalje samo zahteve za čitanje i ne menja ništa u autu, ali na ovom ECU-u još nije probano. " +
+                    "Ako primetiš nešto neobično, prekini vezu i ugasi kontakt."
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                confirmScan = false
+                c.scanManufacturer()
+            }) { Text("Ispitaj") }
+        },
+        dismissButton = { TextButton(onClick = { confirmScan = false }) { Text("Odustani") } },
+    )
     if (confirm) Confirm(
         "Snimanje je u toku", "Prekid veze završava snimanje. Do sada snimljeno ostaje u Logovima.", "Prekini",
         onDismiss = { confirm = false }, onConfirm = c::disconnect,
     )
+}
+
+private fun internetText(st: AppState) = when (st.internet) {
+    Internet.Mobile -> "radi preko mobilnih podataka"
+    Internet.Wifi -> "radi preko WiFi-ja"
+    Internet.None -> "ne radi"
+}
+
+@Composable
+private fun NoInternet(c: Controller, st: AppState) = Card(Modifier.fillMaxWidth()) {
+    val context = LocalContext.current
+    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Adapter radi, ali telefon trenutno nema internet.", fontWeight = FontWeight.SemiBold)
+        if (Build.VERSION.SDK_INT >= 29 && !st.viaApp) {
+            Muted("Aplikacija može da se poveže na WiFi adaptera tako da mobilni podaci nastave da rade.")
+            OutlinedButton(onClick = c::switchToBoth, enabled = !st.monitoring && st.busy == null) { Text("Poveži da rade oba") }
+        } else Muted("Proveri da su mobilni podaci uključeni i da ima signala.")
+        if (Build.VERSION.SDK_INT >= 29) TextButton(
+            onClick = { openSettings(context, Settings.Panel.ACTION_INTERNET_CONNECTIVITY) },
+        ) { Text("Otvori podešavanja interneta") }
+    }
+}
+
+@Composable
+private fun Step(number: Int, text: String) = Row(
+    horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+) {
+    Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = CircleShape) {
+        Box(Modifier.defaultMinSize(32.dp, 32.dp), contentAlignment = Alignment.Center) {
+            Text("$number", style = MaterialTheme.typography.titleSmall)
+        }
+    }
+    Text(text, Modifier.weight(1f))
+}
+
+/** What is typed under Advanced; kept through rotation and stored on Connect. */
+private class AdvancedForm(
+    val open: MutableState<Boolean>, val manual: MutableState<Boolean>, val host: MutableState<String>, val port: MutableState<String>,
+    val ssid: MutableState<String>, val password: MutableState<String>, val viaApp: MutableState<Boolean>,
+) {
+    val portNumber get() = port.value.toIntOrNull()?.takeIf { it in 1..65535 }
+    val passwordOk get() = password.value.isEmpty() || (password.value.length in 8..63 && password.value.all { it in ' '..'~' })
+    val valid get() = (!manual.value || (host.value.isNotEmpty() && portNumber != null)) && passwordOk
+
+    fun save(c: Controller) {
+        c.manual = manual.value
+        if (manual.value) {
+            c.host = host.value
+            c.port = portNumber!!
+        }
+        c.ssid = ssid.value
+        c.password = if (ssid.value.isEmpty()) "" else password.value
+        c.alwaysViaApp = viaApp.value
+    }
+}
+
+@Composable
+private fun rememberAdvancedForm(c: Controller) = AdvancedForm(
+    rememberSaveable { mutableStateOf(c.manual) },
+    rememberSaveable { mutableStateOf(c.manual) },
+    rememberSaveable { mutableStateOf(c.host) },
+    rememberSaveable { mutableStateOf(c.port.toString()) },
+    rememberSaveable { mutableStateOf(c.ssid) },
+    rememberSaveable { mutableStateOf(c.password) },
+    rememberSaveable(c.alwaysViaApp) { mutableStateOf(c.alwaysViaApp) },
+)
+
+@Composable
+private fun Advanced(f: AdvancedForm) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { f.open.value = !f.open.value },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Napredno", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        Icon(
+            if (f.open.value) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+            if (f.open.value) "Sakrij" else "Prikaži",
+        )
+    }
+    if (!f.open.value) return
+    Toggle("Ručna adresa adaptera", f.manual)
+    if (f.manual.value) {
+        OutlinedTextField(
+            f.host.value, { f.host.value = it.trim() }, label = { Text("IP adresa") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            f.port.value, { f.port.value = it.trim() }, label = { Text("Port") }, singleLine = true, isError = f.portNumber == null,
+            supportingText = if (f.portNumber == null) ({ Text("Broj od 1 do 65535") }) else null,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth(),
+        )
+    }
+    if (Build.VERSION.SDK_INT >= 29) {
+        OutlinedTextField(
+            f.ssid.value, { f.ssid.value = it }, label = { Text("Ime WiFi mreže adaptera") }, singleLine = true,
+            supportingText = { Text("Prazno: traže se mreže sa „OBD“ u imenu") }, modifier = Modifier.fillMaxWidth(),
+        )
+        if (f.ssid.value.isNotEmpty()) OutlinedTextField(
+            f.password.value, { f.password.value = it }, label = { Text("Lozinka, ako je ima") }, singleLine = true, isError = !f.passwordOk,
+            supportingText = if (!f.passwordOk) ({ Text("8 do 63 znaka, bez naših slova") }) else null,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth(),
+        )
+        Toggle("Uvek poveži kroz aplikaciju (WiFi i mobilni zajedno)", f.viaApp)
+    }
+}
+
+@Composable
+private fun Toggle(text: String, value: MutableState<Boolean>) = Row(
+    Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(value.value, role = Role.Switch) { value.value = it },
+    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+) {
+    Text(text, Modifier.weight(1f))
+    Switch(value.value, null)
+}
+
+private fun openSettings(context: Context, action: String) {
+    runCatching { context.startActivity(Intent(action)) }
 }
 
 @Composable
@@ -380,7 +532,10 @@ private fun LiveScreen(c: Controller, st: AppState, short: Boolean) {
         view.keepScreenOn = st.monitoring
         onDispose { view.keepScreenOn = false }
     }
-    val chosen = st.sensors.filter { it.key in st.chosen }
+    val chosen = st.followed
+    // A commanded value is drawn on the chart of its actual value, not on its own.
+    val paired = chosen.mapNotNull { it.pairKey }.filter { k -> chosen.any { it.key == k } }.toSet()
+    val shownCharts = chosen.filter { it.key !in paired }
     val shownCursor = cursor?.takeIf { it >= chart.now - Controller.WINDOW_MS }
 
     if (st.conn == ConnState.Off) {
@@ -408,8 +563,9 @@ private fun LiveScreen(c: Controller, st: AppState, short: Boolean) {
             if (!st.monitoring && chart.series.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                 Muted("„Prati“ samo prikazuje vrednosti. „Snimaj“ ih i čuva u log, proverava greške na 10 s i radi sa ugašenim ekranom.")
             }
-            if (chart.series.isNotEmpty()) items(chosen, key = { it.key }) { s ->
-                SensorChart(s, chart.series[s.key] ?: emptyList(), chart.marks, chart.now, shownCursor, frozen != null) { cursor = it }
+            if (chart.series.isNotEmpty()) items(shownCharts, key = { it.key }) { s ->
+                val commanded = s.pairKey?.takeIf { it in paired }?.let { chart.series[it] ?: emptyList() }
+                SensorChart(s, chart.series[s.key] ?: emptyList(), commanded, chart.marks, chart.now, shownCursor, frozen != null) { cursor = it }
             }
         }
     }
@@ -418,16 +574,20 @@ private fun LiveScreen(c: Controller, st: AppState, short: Boolean) {
         title = { Text("Parametri") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Muted("Manje parametara znači češće očitavanje.")
+                Muted("Najvažniji se čitaju u svakom krugu, ostali naizmenično, pa slobodno prati sve.")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AssistChip(onClick = c::followAll, label = { Text("Sve") })
+                    AssistChip(onClick = c::followTurbo, label = { Text("Samo turbo") })
+                }
                 st.sensors.forEach { s ->
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                            .toggleable(s.key in st.chosen, role = Role.Checkbox) { c.choose(s.key, it) },
+                            .toggleable(s.key !in st.hidden, role = Role.Checkbox) { c.choose(s.key, it) },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Checkbox(s.key in st.chosen, null)
-                        Text("${s.name} (${s.unit})")
+                        Checkbox(s.key !in st.hidden, null)
+                        Text(if (s.unit.isEmpty()) s.name else "${s.name} (${s.unit})")
                     }
                 }
             }
@@ -446,6 +606,7 @@ private fun LiveHeader(
     val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { c.startRecording() }
     Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (st.conn == ConnState.Connecting) Text(st.status, color = MaterialTheme.colorScheme.error)
+        if (st.conn == ConnState.Connecting && st.canRetryNetwork) OutlinedButton(onClick = c::retryNetwork) { Text("Traži WiFi adaptera") }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             itemVerticalAlignment = Alignment.CenterVertically,
@@ -513,7 +674,7 @@ private fun LogsScreen(c: Controller, st: AppState) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Muted(
                 if (st.files.isEmpty()) "Još nema snimaka. Snimi vožnju na kartici Praćenje ili napravi izveštaj na kartici Veza."
-                else "WiFi adaptera nema internet. Za slanje se prvo prebaci na mobilnu mrežu ili drugi WiFi."
+                else "Za slanje treba internet: mobilni podaci mogu da rade i dok si povezan na adapter."
             )
         }
         items(st.files, key = { it.name }) { f ->

@@ -88,7 +88,9 @@ class DemoLink(
     private fun b(v: Double) = "%02X".format(v.toInt().coerceIn(0, 255))
     private fun w(v: Double) = "%04X".format(v.toInt().coerceIn(0, 65535))
 
-    private fun answer(c: String): String {
+    private fun answer(command: String): String {
+        // "010C1": the trailing digit is the number of expected replies
+        val c = if (command.length == 5 && command.startsWith("01")) command.take(4) else command
         if (c.startsWith("AT")) {
             when (c) {
                 "ATZ" -> return "\r\rELM327 v1.5"
@@ -106,8 +108,13 @@ class DemoLink(
         updateFault()
         val data = when (c) {
             "0100" -> "4100983B8011" // 01 04 05 0B 0C 0D 0F 10 11 1C
-            "0120" -> "412080000001"
-            "0140" -> "414000000000"
+            "0120" -> "412080002001" // 21 33
+            "0140" -> "414000800001" // 49
+            "0160" -> "416000018000" // 70 71
+            "0133" -> "413362"
+            "0149" -> "4149" + b(load() * 2.4)
+            "0170" -> "417003" + w((98 + max(0.0, load() - 25) * 1.95) * 32) + w((98 + max(0.0, load() - 25) * 1.8) * 32) + "0000000000"
+            "0171" -> "417103" + b((80 - load() * 0.6) * 2.55) + b((77 - load() * 0.6) * 2.55) + "000000"
             "0101" -> if (fault) "410181000000" else "410100000000"
             "0104" -> "4104" + b(load() * 2.55)
             "0105" -> "4105" + b(80 + 40.0)
@@ -139,7 +146,12 @@ class DemoLink(
             "020D00" -> "420D0046"
             "020F00" -> "420F0041"
             "0904" -> if (can) "013\r0: 490401463030\r1: 53494D2D54455354\r2: 2D30310000000000" else "NO DATA"
-            else -> "NO DATA"
+            else -> when {
+                c == "2101" -> "6101" + w(rpm()) + w(120.0) + "0055"
+                c == "2110" -> "61105A4641313932303030303030303030303030" + "11"
+                c.startsWith("21") -> "7F2112"
+                else -> "NO DATA"
+            }
         }
         val full = if (headers && data.startsWith("4")) (if (can) "7E806$data" else "86F110${data}AA") else data
         return if (c == "0100" && proto == '0' && !headers) "SEARCHING...\r$full" else full
