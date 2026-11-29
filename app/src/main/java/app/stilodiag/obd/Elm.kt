@@ -1,0 +1,137 @@
+package app.stilodiag.obd
+
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.IOException
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+
+/** Raw byte link to the adapter. Blocking; called only from background threads. */
+interface Link {
+    /** Null means nothing arrived in time. Throws IOException when the link is gone. */
+    fun read(timeoutMs: Int): ByteArray?
+    fun write(bytes: ByteArray)
+    fun close()
+}
+
+class ElmReply(val command: String, val raw: String, val elapsedMs: Long, val timedOut: Boolean) {
+    /** Payload of each response message, e.g. 41 0C 0C 80. Empty when there was no data. */
+    val messages: List<IntArray> = ElmParser.parse(raw)
+    val oneLine: String = raw.trim().replace(Regex("[\r\n]+"), " | ")
+
+    /** Data bytes of the first positive answer that starts with [prefix]. */
+    fun data(vararg prefix: Int): IntArray? = messages
+        .firstOrNull { m -> m.size > prefix.size && prefix.indices.all { m[it] == prefix[it] } }
+        ?.let { it.copyOfRange(prefix.size, it.size) }
+}
+
+object ElmParser {
+    private val noise = Regex("""SEARCHING\.*|BUS ?INIT: ?\.*(OK)?""", RegexOption.IGNORE_CASE)
+    private val hex = Regex("^[0-9A-F]+$")
+    private val canSegment = Regex("^[0-9A-F]:([0-9A-F]*)$")
+
+    fun parse(raw: String): List<IntArray> {
+        val result = mutableListOf<IntArray>()
+        val segments = StringBuilder()
+        var expected = -1
+        for (l in noise.replace(raw, "\r").split('\r', '\n')) {
+            val line = l.replace(" ", "").replace("\u0000", "").uppercase()
+            if (line.isEmpty()) continue
+            val seg = canSegment.find(line)
+            when {
+                seg != null -> segments.append(seg.groupValues[1])
+                line.length == 3 && hex.matches(line) -> expected = line.toInt(16) // CAN multi-frame length
+                line.length % 2 == 0 && hex.matches(line) -> result += bytes(line)
+                // everything else is status text: NO DATA, ?, STOPPED, ...
+            }
+        }
+        if (segments.isNotEmpty() && segments.length % 2 == 0) {
+            val b = bytes(segments.toString())
+            result += if (expected in 0 until b.size) b.copyOf(expected) else b
+        }
+        return result
+    }
+
+    private fun bytes(s: String) = IntArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16) }
+}
+
+class Elm(private val link: Link) {
+    private val mutex = Mutex()
+    private val transcript = ArrayDeque<String>()
+
+    suspend fun send(command: String, timeoutMs: Int = 5000): ElmReply {
+        require(readOnly.matches(command)) { "Odbijeno: '$command' nije komanda za čitanje." }
+        return mutex.withLock { exchange(command, timeoutMs) }
+    }
+
+    /** The only command in the app that changes anything in the car: Mode 04. */
+    suspend fun sendClearCodes(): ElmReply = mutex.withLock { exchange("04", 10000) }
+
+    fun transcript(): List<String> = synchronized(transcript) { transcript.toList() }
+
+    fun close() = link.close()
+
+    private fun log(line: String) = synchronized(transcript) {
+        transcript.addLast("${LocalTime.now().format(clock)}  $line")
+        while (transcript.size > 2000) transcript.removeFirst()
+    }
+
+    private fun exchange(command: String, timeoutMs: Int): ElmReply {
+        val start = System.nanoTime()
+        fun ms() = (System.nanoTime() - start) / 1_000_000
+        link.write("$command\r".toByteArray(Charsets.US_ASCII))
+
+        val sb = StringBuilder()
+        var timedOut = false
+        while (!sb.contains('>')) {
+            val left = timeoutMs - ms().toInt()
+            val chunk = if (left > 0) link.read(left) else null
+            if (chunk == null) {
+                timedOut = true
+                break
+            }
+            sb.append(String(chunk, Charsets.US_ASCII))
+        }
+        var text = sb.toString().replace(">", "").replace("\u0000", "")
+        // Drop the echoed command (echo is on until ATE0 has been processed).
+        if (text.trimStart().startsWith(command, ignoreCase = true) && text.trimStart().drop(command.length).startsWith("\r"))
+            text = text.trimStart().drop(command.length)
+
+        val reply = ElmReply(command, text, ms(), timedOut)
+        log("> ${command.padEnd(8)} < ${reply.oneLine}  [${reply.elapsedMs} ms${if (timedOut) ", TIMEOUT" else ""}]")
+        if (timedOut) resync()
+        return reply
+    }
+
+    /**
+     * After a timeout, a late answer must not be read as the reply to the next command.
+     * So wait for the overdue '>' prompt, then for silence, before going on.
+     */
+    private fun resync() {
+        log("(resync)")
+        // A space interrupts a running request. A bare CR would make an idle ELM327 repeat its last command.
+        link.write(" ".toByteArray())
+        var promptSeen = false
+        val start = System.nanoTime()
+        while ((System.nanoTime() - start) / 1_000_000 < RESYNC_MS) {
+            val chunk = link.read(if (promptSeen) 400 else RESYNC_MS)
+            if (chunk == null) {
+                if (promptSeen) return
+            } else if (chunk.contains('>'.code.toByte())) {
+                promptSeen = true
+            }
+        }
+        // Continuing would risk matching answers to the wrong question.
+        throw IOException("Adapter je prestao da odgovara.")
+    }
+
+    companion object {
+        private const val RESYNC_MS = 10000
+        private val clock = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
+
+        /** Adapter setup and read-only OBD services. Mode 04, 08 and all others are refused. */
+        private val readOnly = Regex(
+            "^AT(Z|I|RV|DP|DPN|E0|L0|S0|H[01]|SP[0-9A]|AT[012])$|^(01|02|09)[0-9A-F]{2,5}$|^(03|07)$"
+        )
+    }
+}

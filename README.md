@@ -1,0 +1,24 @@
+# StiloDiag
+
+Android aplikacija (Kotlin, Compose) za WiFi ELM327. Prvi cilj: P0046 na Fiat Stilo 1.9 JTD 115 KS.
+Podaci daju tragove; uzrok se potvrđuje fizičkim merenjem.
+
+- **Veza**: povezivanje, demo bez auta, izveštaj o tome šta ECU podržava
+- **Greške**: sačuvane, pending, freeze frame, brisanje (prvo čuva izveštaj)
+- **Praćenje**: grafikoni poslednjih 60 s, snimanje u CSV i sa ugašenim ekranom
+- **Logovi**: deljenje i čuvanje na telefon
+
+Jedina komanda koja nešto menja u autu je OBD Mode 04 (brisanje grešaka). Sve ostale
+su ograničene na čitanje u `Elm.kt`. VIN se ne čita.
+
+## Log
+
+Redovi sa `#` su zaglavlje. Svaki red podataka je jedno očitavanje, jer adapter čita vrednosti jednu po jednu:
+
+`time,elapsed_ms,kind,pid,name,value,unit,raw` (`kind` je `data` ili `event`)
+
+## Build
+
+    gradlew assembleDebug testDebugUnitTest
+
+Jezgro bez Android zavisnosti je u `obd/`, testovi u `app/src/test`.
