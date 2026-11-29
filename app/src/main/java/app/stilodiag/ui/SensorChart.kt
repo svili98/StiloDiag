@@ -15,11 +15,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -27,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.stilodiag.Controller
 import app.stilodiag.Mark
+import app.stilodiag.MarkKind
 import app.stilodiag.Point
 import app.stilodiag.obd.Sensor
 import app.stilodiag.obd.Sensors
@@ -55,6 +58,7 @@ fun SensorChart(
     marks: List<Mark>,
     now: Long,
     cursor: Long?,
+    paused: Boolean,
     onCursor: (Long?) -> Unit,
 ) {
     val c = LocalChartColors.current
@@ -70,13 +74,14 @@ fun SensorChart(
             .fillMaxWidth()
             .background(c.surface, RoundedCornerShape(12.dp))
             .padding(12.dp)
+            .semantics(mergeDescendants = true) {} // read out as one: name, value, unit
     ) {
-        Row(verticalAlignment = Alignment.Bottom) {
+        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(sensor.name, color = c.muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
             if (atCursor != null)
-                Text("pre ${(now - atCursor.t) / 1000} s  ", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                Text("pre ${(now - atCursor.t) / 1000} s", color = c.muted, style = MaterialTheme.typography.bodySmall)
             Text(shown?.let { Sensors.format(it.v) } ?: "–", color = c.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-            Text(" ${sensor.unit}", color = c.muted, style = MaterialTheme.typography.bodySmall)
+            Text(sensor.unit, color = c.muted, style = MaterialTheme.typography.bodySmall)
         }
         Spacer(Modifier.height(4.dp))
         Canvas(
@@ -113,7 +118,17 @@ fun SensorChart(
                 prev = p
             }
             clipRect {
-                for (m in marks) drawLine(c.mark, Offset(x(m.t), 0f), Offset(x(m.t), h), 1.5.dp.toPx())
+                for (m in marks) drawLine(
+                    color = when (m.kind) {
+                        MarkKind.Fault -> c.fault
+                        MarkKind.User -> c.user
+                        MarkKind.Info -> c.muted
+                    },
+                    start = Offset(x(m.t), 0f),
+                    end = Offset(x(m.t), h),
+                    strokeWidth = 2.dp.toPx(),
+                    pathEffect = dash(m.kind)?.let { d -> PathEffect.dashPathEffect(FloatArray(2) { d.toPx() }) },
+                )
                 drawPath(path, c.line, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
             if (atCursor != null) {
@@ -128,6 +143,48 @@ fun SensorChart(
             drawText(measurer, Sensors.format(hi), Offset(2.dp.toPx(), 1.dp.toPx()), style)
             val low = measurer.measure(Sensors.format(lo), style)
             drawText(low, topLeft = Offset(2.dp.toPx(), h - low.size.height))
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            for (t in listOf("−60 s", "−30 s", if (paused) "pauza" else "sada")) Text(t, color = c.muted, fontSize = 10.sp, lineHeight = 12.sp)
+        }
+    }
+}
+
+/** Faults are solid; the other kinds differ in dash as well as color. */
+private fun dash(kind: MarkKind) = when (kind) {
+    MarkKind.Fault -> null
+    MarkKind.User -> 6.dp
+    MarkKind.Info -> 2.dp
+}
+
+/** Says what the vertical lines currently on the charts mean. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun MarkLegend(kinds: Set<MarkKind>) {
+    val c = LocalChartColors.current
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        for (kind in MarkKind.entries.filter { it in kinds }) Row(
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val color = when (kind) {
+                MarkKind.Fault -> c.fault
+                MarkKind.User -> c.user
+                MarkKind.Info -> c.muted
+            }
+            Canvas(Modifier.size(width = 6.dp, height = 16.dp)) {
+                drawLine(
+                    color, Offset(size.width / 2, 0f), Offset(size.width / 2, size.height), 2.dp.toPx(),
+                    pathEffect = dash(kind)?.let { d -> PathEffect.dashPathEffect(FloatArray(2) { d.toPx() / 2 }) },
+                )
+            }
+            Text(
+                when (kind) {
+                    MarkKind.Fault -> "nova greška"
+                    MarkKind.User -> "tvoja oznaka"
+                    MarkKind.Info -> "prekid veze / ECU"
+                },
+                style = MaterialTheme.typography.bodySmall, color = c.muted,
+            )
         }
     }
 }

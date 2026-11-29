@@ -22,12 +22,15 @@ enum class ConnState { Off, Connecting, On }
 
 /** [t] is in ms on the monotonic clock of [Controller.now]. */
 class Point(val t: Long, val v: Double)
-class Mark(val t: Long, val text: String)
+enum class MarkKind { Fault, User, Info }
+class Mark(val t: Long, val text: String, val kind: MarkKind)
 
 data class AppState(
     val conn: ConnState = ConnState.Off,
     val demo: Boolean = false,
     val status: String = "Nije povezano",
+    /** True when [status] explains a failure, not just the current state. */
+    val failed: Boolean = false,
     val adapter: String = "",
     val voltage: String = "",
     val protocol: String = "",
@@ -39,6 +42,10 @@ data class AppState(
     val busy: String? = null,
     val monitoring: Boolean = false,
     val recording: File? = null,
+    /** [Controller.now] at the start of recording. */
+    val recordingSince: Long = 0,
+    /** New faults seen while recording; stay until the user dismisses them. */
+    val alerts: List<String> = emptyList(),
     val rows: Int = 0,
     val rate: Double = 0.0,
     val message: String? = null,
@@ -67,6 +74,10 @@ class Controller(private val context: Context, private val log: AppLog) {
     private val _chart = MutableStateFlow(ChartData())
     val chart: StateFlow<ChartData> = _chart.asStateFlow()
 
+    /** A paused copy of the charts; kept here so it survives rotation. */
+    private val _frozen = MutableStateFlow<ChartData?>(null)
+    val frozen: StateFlow<ChartData?> = _frozen.asStateFlow()
+
     var host: String
         get() = prefs.getString("host", "192.168.0.10")!!
         set(v) = prefs.edit { putString("host", v) }
@@ -88,7 +99,7 @@ class Controller(private val context: Context, private val log: AppLog) {
 
     fun connect(demo: Boolean) {
         if (_state.value.conn != ConnState.Off) return
-        _state.update { it.copy(conn = ConnState.Connecting, demo = demo, status = "Povezujem…") }
+        _state.update { it.copy(conn = ConnState.Connecting, demo = demo, failed = false, status = "Povezujem…") }
         log.line("Povezivanje: ${if (demo) "DEMO" else "$host:$port"}")
         connectJob = scope.launch {
             try {
@@ -99,7 +110,7 @@ class Controller(private val context: Context, private val log: AppLog) {
                 if (!isActive) return@launch // the user gave up; disconnect() takes care of the rest
                 log.error("pri povezivanju", e)
                 closeLink()
-                _state.update { it.copy(conn = ConnState.Off, status = e.message ?: "Povezivanje nije uspelo.") }
+                _state.update { it.copy(conn = ConnState.Off, failed = true, status = e.message ?: "Povezivanje nije uspelo.") }
             }
         }
     }
@@ -114,7 +125,7 @@ class Controller(private val context: Context, private val log: AppLog) {
         log.line("Povezano: ${s.adapter}, ${s.protocol}, PID: ${s.supported.joinToString(" ") { "%02X".format(it) }}")
         _state.update {
             it.copy(
-                conn = ConnState.On, status = if (demo) "Povezano (DEMO)" else "Povezano",
+                conn = ConnState.On, failed = false, status = if (demo) "Povezano (DEMO)" else "Povezano",
                 adapter = s.adapter, voltage = s.voltage, protocol = s.protocol, sensors = s.sensors,
             )
         }
@@ -143,7 +154,7 @@ class Controller(private val context: Context, private val log: AppLog) {
             closeLink() // in case a connection was just being made
             _state.update {
                 it.copy(
-                    conn = ConnState.Off, status = "Nije povezano", monitoring = false, sensors = emptyList(),
+                    conn = ConnState.Off, failed = false, status = "Nije povezano", monitoring = false, sensors = emptyList(),
                     codes = null, freeze = null, rate = 0.0,
                 )
             }
@@ -171,7 +182,7 @@ class Controller(private val context: Context, private val log: AppLog) {
                 // While monitoring, the monitor loop notices the broken link itself and reconnects.
                 if (!_state.value.monitoring && session === s) {
                     closeLink()
-                    _state.update { it.copy(conn = ConnState.Off, status = e.message ?: "Veza je prekinuta.") }
+                    _state.update { it.copy(conn = ConnState.Off, failed = true, status = e.message ?: "Veza je prekinuta.") }
                 }
             } finally {
                 _state.update { it.copy(busy = null) }
@@ -262,6 +273,11 @@ class Controller(private val context: Context, private val log: AppLog) {
         history.clear()
         marks.clear()
         sampleTimes.clear()
+        _frozen.value = null
+    }
+
+    fun togglePause() {
+        _frozen.value = if (_frozen.value == null) _chart.value else null
     }
 
     fun startMonitoring() {
@@ -329,6 +345,7 @@ class Controller(private val context: Context, private val log: AppLog) {
         }
         stopRecording()
         monitorJob?.cancel()
+        _frozen.value = null
         _state.update { it.copy(monitoring = false, rate = 0.0) }
     }
 
@@ -370,10 +387,15 @@ class Controller(private val context: Context, private val log: AppLog) {
     private fun onEvent(text: String, mark: Boolean = true) {
         log.line("Događaj: $text")
         record { it.event(text) }
-        if (text.startsWith("NOVA GREŠKA")) say(text)
-        // Bookkeeping events go to the log only; a red line on the chart means something happened.
+        val fault = text.startsWith("NOVA GREŠKA")
+        if (fault) {
+            val clock = LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+            _state.update { it.copy(alerts = it.alerts + "${if (it.demo) "DEMO: " else ""}$text, u $clock") }
+        }
+        val kind = if (fault) MarkKind.Fault else if (text.startsWith("OZNAKA")) MarkKind.User else MarkKind.Info
+        // Bookkeeping events go to the log only; a line on the chart means something happened.
         if (!mark || text.startsWith("Početno stanje") || text.startsWith("Freeze frame")) return
-        synchronized(history) { marks.addLast(Mark(now(), text)) }
+        synchronized(history) { marks.addLast(Mark(now(), text, kind)) }
     }
 
     fun mark() {
@@ -407,7 +429,7 @@ class Controller(private val context: Context, private val log: AppLog) {
         }
         writer = w
         if (!st.monitoring) resetHistory()
-        _state.update { it.copy(recording = file, rows = 0, monitoring = true) }
+        _state.update { it.copy(recording = file, recordingSince = now(), rows = 0, monitoring = true) }
         launchMonitor() // a fresh monitor writes the starting state of the codes into this log
         ContextCompat.startForegroundService(context, Intent(context, RecordingService::class.java))
         refreshFiles()
@@ -464,6 +486,7 @@ class Controller(private val context: Context, private val log: AppLog) {
         refreshFiles()
     }
 
+    fun dismissAlerts() = _state.update { it.copy(alerts = emptyList()) }
     fun say(text: String) = _state.update { it.copy(message = text) }
     fun messageShown() = _state.update { it.copy(message = null) }
 
