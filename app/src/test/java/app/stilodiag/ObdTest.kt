@@ -160,7 +160,7 @@ class ObdTest {
         } catch (e: IOException) {
             assertTrue(e.message!!.contains("UNABLE TO CONNECT"))
         }
-        assertEquals(6, lines.count { it.first.contains("> 0100") && it.first.contains("UNABLE TO CONNECT") && !it.second })
+        assertEquals(ObdSession.SEARCH_ALL.length, lines.count { it.first.contains("> 0100") && it.first.contains("UNABLE TO CONNECT") && !it.second })
         assertTrue(lines.any { it.first.contains("> ATZ") && it.second })
     }
 
@@ -224,6 +224,100 @@ class ObdTest {
         assertTrue(text.contains("krug 5"))
         for (c in sent) assertTrue(c, c.isEmpty() || c.startsWith("AT") || c.startsWith("01") || Regex("21[0-9A-F]{2}").matches(c))
         assertEquals("back on normal OBD", listOf("P0046"), s.readCodes().stored)
+    }
+
+    /** Answers [command] with [answer] instead of the demo, once [on] says so. */
+    private class Override(val inner: Link, val command: String, val answer: String, val on: () -> Boolean) : Link {
+        val sent = mutableListOf<String>()
+        private var pending = false
+        override fun write(bytes: ByteArray) {
+            val c = String(bytes).trim()
+            sent += c
+            if (c.startsWith(command) && on()) pending = true else inner.write(bytes)
+        }
+        override fun read(timeoutMs: Int) =
+            if (pending) "$answer\r\r>".toByteArray().also { pending = false } else inner.read(timeoutMs)
+        override fun close() = inner.close()
+    }
+
+    @Test fun nothingButReadingServicesPassesTheGate() = runBlocking {
+        val passed = sortedSetOf<String>()
+        val elm = Elm(object : Link {
+            var q: String? = null
+            override fun read(timeoutMs: Int) = q?.toByteArray().also { q = null }
+            override fun write(bytes: ByteArray) { q = "OK\r\r>" }
+            override fun close() {}
+        })
+        suspend fun attempt(c: String) = try {
+            elm.send(c)
+            true
+        } catch (_: IllegalArgumentException) {
+            false
+        }
+        for (a in 0..0xFF) for (tail in listOf("", "0", "00", "000", "0000", "00000", "0000000000")) {
+            val s = "%02X".format(a)
+            if (attempt(s + tail) || attempt(s.lowercase() + tail)) passed += s
+        }
+        assertEquals(sortedSetOf("01", "02", "03", "07", "09"), passed)
+        for (c in listOf(
+            "ATPP00SV00", "ATPPFFON", "ATBRD23", "ATSH000000", "ATSH7E0", "ATMA", "ATCRA", "ATFI", "ATSI", "ATWM", "ATSW00",
+            "ATIIA10", "ATCAF0", "ATZ\r04", "0100\n04", "14FF00", "2E0000", "3B00", "300000", "310000", "2F0000", "2701", "1101", "1085", "340000",
+        )) assertFalse(c, attempt(c))
+    }
+
+    @Test fun reconnectUsesOnlyTheKnownProtocolAndKLineComesFirst() = runBlocking {
+        fun dead() = object : Link {
+            val protocols = mutableListOf<String>()
+            var q: String? = null
+            override fun read(timeoutMs: Int) = q?.toByteArray().also { q = null }
+            override fun write(bytes: ByteArray) {
+                val c = String(bytes).trim()
+                if (c.startsWith("ATSP")) protocols += c.drop(4)
+                q = (if (c == "0100") "UNABLE TO CONNECT" else "ELM327 v1.5") + "\r\r>"
+            }
+            override fun close() {}
+        }
+        val first = dead()
+        runCatching { ObdSession.open(Elm(first)) }
+        assertEquals(listOf("5", "4", "3", "0"), first.protocols)
+        val again = dead()
+        runCatching { ObdSession.open(Elm(again), "5") }
+        assertEquals(listOf("5"), again.protocols)
+        assertEquals('5', ObdSession.open(Elm(DemoLink(replyMs = 1))).protocolDigit)
+    }
+
+    @Test fun clearRefusedWhenEngineStateIsUnknown() = runBlocking {
+        var on = false
+        val link = Override(DemoLink(replyMs = 1, engineRunning = { false }), "010C", "NO DATA") { on }
+        val s = ObdSession.open(Elm(link))
+        on = true
+        assertTrue(s.clearCodes(0) is ClearResult.Refused)
+        assertFalse("04" in link.sent)
+    }
+
+    @Test fun manufacturerScanRefusedWhenSpeedIsUnknown() = runBlocking {
+        var on = false
+        val link = Override(DemoLink(replyMs = 1, engineRunning = { false }), "010D", "NO DATA") { on }
+        val s = ObdSession.open(Elm(link))
+        on = true
+        try {
+            s.scanManufacturer("t")
+            fail()
+        } catch (_: RefusedException) {
+        }
+        assertTrue(link.sent.none { it.startsWith("21") })
+    }
+
+    @Test fun manufacturerScanStopsWhenTheCarMovesOrSpeedIsLost() = runBlocking {
+        for ((answer, reason) in listOf("410D05" to "auto se pokrenuo", "NO DATA" to "više ne javlja brzinu")) {
+            lateinit var link: Override
+            link = Override(DemoLink(replyMs = 1, engineRunning = { false }), "010D", answer) { link.sent.count { it.startsWith("21") } >= 40 }
+            val s = ObdSession.open(Elm(link))
+            val text = s.scanManufacturer("t")
+            assertTrue(text, text.contains("PREKINUTO") && text.contains(reason))
+            assertEquals("stopped at the next check", 48, link.sent.count { it.startsWith("21") })
+            assertEquals("back on normal OBD", listOf("P0046"), s.readCodes().stored)
+        }
     }
 
     @Test fun manufacturerScanRefusedWhileMoving() = runBlocking {

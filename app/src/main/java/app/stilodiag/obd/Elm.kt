@@ -81,6 +81,9 @@ class Elm(
     suspend fun setPhysicalAddress(address: Int): ElmReply =
         mutex.withLock { exchange("ATSH81%02XF1".format(address and 0xFF), 2000) }
 
+    /** Back to the standard KWP2000 header for OBD requests. Adapter setting only. */
+    suspend fun setObdAddress(): ElmReply = mutex.withLock { exchange("ATSHC233F1", 2000) }
+
     /** KWP2000 service 21: reads one manufacturer data block. Reading only; nothing else of KWP2000 can be sent. */
     suspend fun readLocalId(id: Int): ElmReply = mutex.withLock { exchange("21%02X".format(id and 0xFF), 2500) }
 

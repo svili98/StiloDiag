@@ -117,6 +117,13 @@ class Controller(private val context: Context, private val log: AppLog) {
     var alwaysViaApp: Boolean
         get() = prefs.getBoolean("viaApp", false)
         set(v) = prefs.edit { putBoolean("viaApp", v) }
+    /** Try every protocol, for a different car; otherwise only the known one and K-line. */
+    var searchAll: Boolean
+        get() = prefs.getBoolean("searchAll", false)
+        set(v) = prefs.edit { putBoolean("searchAll", v) }
+    private var lastProtocol: String?
+        get() = prefs.getString("protocol", null)?.takeIf { it.length == 1 && it[0] in "123456789A" }
+        set(v) = prefs.edit { putString("protocol", v) }
     private var lastHost: String?
         get() = prefs.getString("lastHost", null)
         set(v) = prefs.edit { putString("lastHost", v) }
@@ -195,10 +202,11 @@ class Controller(private val context: Context, private val log: AppLog) {
                 _state.update { it.copy(conn = ConnState.Off, failed = true, status = WIFI_GONE) }
             }
         }
-        val s = ObdSession.open(Elm(l, ::onLine)) { msg -> _state.update { it.copy(status = msg) } }
+        val s = ObdSession.open(Elm(l, ::onLine), protocols(prompt)) { msg -> _state.update { it.copy(status = msg) } }
         currentCoroutineContext().ensureActive()
         session = s
         if (net?.viaApp == true) asksLeft = 2
+        if (!demo) lastProtocol = s.protocolDigit.toString()
         log.line("Povezano: ${s.adapter}, ${s.protocol}, PID: ${s.supported.joinToString(" ") { "%02X".format(it) }}")
         _state.update {
             it.copy(
@@ -206,6 +214,16 @@ class Controller(private val context: Context, private val log: AppLog) {
                 viaApp = !demo && net?.viaApp == true, canRetryNetwork = false,
                 adapter = s.adapter, voltage = s.voltage, protocol = s.protocol, sensors = s.sensors,
             )
+        }
+    }
+
+    private fun protocols(prompt: Boolean): String {
+        val known = if (_state.value.demo) null else lastProtocol
+        return when {
+            known == null -> ObdSession.SEARCH_ALL
+            !prompt -> "$known" // reconnecting, perhaps while driving: no searching
+            searchAll -> (known + ObdSession.SEARCH_ALL).toList().distinct().joinToString("")
+            else -> (known + ObdSession.K_LINE).toList().distinct().joinToString("")
         }
     }
 

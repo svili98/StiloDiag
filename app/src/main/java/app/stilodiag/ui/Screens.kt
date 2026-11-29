@@ -323,7 +323,8 @@ private fun LinkScreen(c: Controller, st: AppState) = Page {
         title = { Text("Ispitati Fiat podatke?") },
         text = {
             Text(
-                "Auto mora da stoji, po mogućstvu sa upaljenim motorom na leru. Traje nekoliko minuta.\n\n" +
+                "Auto mora da stoji, parkiran. Prvi put uradi sa ugašenim motorom i uključenim kontaktom, a ako sve prođe, " +
+                    "ponovi sa motorom na leru. Traje nekoliko minuta i samo se prekida ako auto krene.\n\n" +
                     "Aplikacija šalje samo zahteve za čitanje i ne menja ništa u autu, ali na ovom ECU-u još nije probano. " +
                     "Ako primetiš nešto neobično, prekini vezu i ugasi kontakt."
             )
@@ -378,7 +379,7 @@ private fun Step(number: Int, text: String) = Row(
 /** What is typed under Advanced; kept through rotation and stored on Connect. */
 private class AdvancedForm(
     val open: MutableState<Boolean>, val manual: MutableState<Boolean>, val host: MutableState<String>, val port: MutableState<String>,
-    val ssid: MutableState<String>, val password: MutableState<String>, val viaApp: MutableState<Boolean>,
+    val ssid: MutableState<String>, val password: MutableState<String>, val viaApp: MutableState<Boolean>, val searchAll: MutableState<Boolean>,
 ) {
     val portNumber get() = port.value.toIntOrNull()?.takeIf { it in 1..65535 }
     val passwordOk get() = password.value.isEmpty() || (password.value.length in 8..63 && password.value.all { it in ' '..'~' })
@@ -393,6 +394,7 @@ private class AdvancedForm(
         c.ssid = ssid.value
         c.password = if (ssid.value.isEmpty()) "" else password.value
         c.alwaysViaApp = viaApp.value
+        c.searchAll = searchAll.value
     }
 }
 
@@ -405,6 +407,7 @@ private fun rememberAdvancedForm(c: Controller) = AdvancedForm(
     rememberSaveable { mutableStateOf(c.ssid) },
     rememberSaveable { mutableStateOf(c.password) },
     rememberSaveable(c.alwaysViaApp) { mutableStateOf(c.alwaysViaApp) },
+    rememberSaveable { mutableStateOf(c.searchAll) },
 )
 
 @Composable
@@ -444,6 +447,7 @@ private fun Advanced(f: AdvancedForm) {
         )
         Toggle("Uvek poveži kroz aplikaciju (WiFi i mobilni zajedno)", f.viaApp)
     }
+    Toggle("Drugi auto: traži sve protokole", f.searchAll)
 }
 
 @Composable

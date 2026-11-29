@@ -37,6 +37,9 @@ class ObdSession private constructor(
     /** "1" when the adapter answers sooner if told to expect one reply, see [measureSuffix]. */
     private val suffix: String,
 ) {
+    /** The protocol that works with this car, as the ELM327 digit. */
+    val protocolDigit: Char get() = protocol.substringAfterLast('[').dropLast(1).last()
+
     val quickReplies get() = suffix.isNotEmpty()
 
     suspend fun read(s: Sensor): Reading = read(s.pid, listOf(s)).single().second
@@ -80,12 +83,11 @@ class ObdSession private constructor(
         return FreezeFrame(Dtc.decode(d[0], d[1]), values)
     }
 
-    /** Refuses with the engine running: many ECUs reject it and the result is ambiguous. */
+    /** Only with the engine known to be off: many ECUs reject it otherwise and the result is ambiguous. */
     suspend fun clearCodes(settleMs: Long = 1500): ClearResult {
-        Sensors.of(0x0C)?.takeIf { 0x0C in supported }?.let { rpm ->
-            val v = read(rpm)
-            if (v.value != null && v.value > 0) return ClearResult.Refused("Motor radi. Ugasi motor, ostavi kontakt uključen.")
-        }
+        val rpm = if (0x0C in supported) read(Sensors.of(0x0C)!!).value else null
+        if (rpm == null) return ClearResult.Refused("ECU ne javlja obrtaje, pa ne znam da li je motor ugašen. Ništa nije obrisano.")
+        if (rpm > 0) return ClearResult.Refused("Motor radi. Ugasi motor, ostavi kontakt uključen.")
         val r = elm.sendClearCodes()
         if (r.messages.none { it.isNotEmpty() && it[0] == 0x44 })
             return ClearResult.Refused("ECU nije potvrdio brisanje (${r.oneLine.ifEmpty { "bez odgovora" }}).")
@@ -149,22 +151,43 @@ class ObdSession private constructor(
      */
     suspend fun scanManufacturer(title: String, progress: (String) -> Unit = {}): String {
         if (isCan) return "$title\nECU je na CAN mreži; ovo ispitivanje je za K-liniju (KWP2000).\n"
-        Sensors.of(0x0D)?.takeIf { 0x0D in supported }?.let {
-            val v = read(it).value
-            if (v != null && v > 0) throw RefusedException("Auto se kreće. Ispitivanje se radi samo u mestu.")
-        }
+        val speed = if (0x0D in supported) read(Sensors.of(0x0D)!!).value else null
+        if (speed == null) throw RefusedException("ECU ne javlja brzinu, pa ne znam da li auto stoji. Ispitivanje nije pokrenuto.")
+        if (speed > 0) throw RefusedException("Auto se kreće. Ispitivanje se radi samo u mestu.")
         val address = headerSample.replace(" ", "").drop(4).take(2).toIntOrNull(16) ?: 0x10
-        val original = protocol.substringAfterLast('[').dropLast(1).last()
-        val text = StringBuilder("$title\nVreme: ${LocalDateTime.now().format(stamp)}\nAdapter: $adapter\nProtokol: $protocol\nSa zaglavljem: $headerSample\n")
-        text.appendLine("Adresa ECU-a: %02X".format(address))
-        try {
+        val original = protocolDigit
+        suspend fun enter() {
             if (original != '4' && original != '5') elm.send("ATSP5")
             elm.send("ATAL")
             elm.setPhysicalAddress(address)
+        }
+
+        /** Null means standing still; otherwise why the scan must stop. */
+        suspend fun mustStop(): String? {
+            elm.setObdAddress()
+            var v = elm.send("010D", 2500).data(0x41, 0x0D)
+            if (v == null) { // not understood this way: go back to plain OBD to ask
+                restore(original)
+                v = elm.send("010D", 2500).data(0x41, 0x0D)
+                if (v != null) enter()
+            } else elm.setPhysicalAddress(address)
+            return when {
+                v == null -> "ECU više ne javlja brzinu"
+                v[0] > 0 -> "auto se pokrenuo"
+                else -> null
+            }
+        }
+        val text = StringBuilder("$title\nVreme: ${LocalDateTime.now().format(stamp)}\nAdapter: $adapter\nProtokol: $protocol\nSa zaglavljem: $headerSample\n")
+        text.appendLine("Adresa ECU-a: %02X".format(address))
+        try {
+            enter()
+            var stop: String? = null
             val found = mutableListOf<Int>()
             val refused = sortedMapOf<String, Int>()
             var silent = 0
             for (id in 0..0xFF) {
+                if (id > 0 && id % 16 == 0) stop = mustStop()
+                if (stop != null) break
                 progress("Fiat podaci: blok %02X od FF, nađeno ${found.size}".format(id))
                 val r = elm.readLocalId(id)
                 val d = r.data(0x61, id)
@@ -184,7 +207,9 @@ class ObdSession private constructor(
                 }
             }
             text.appendLine("Nađeno blokova: ${found.size}; odbijeno: $refused; bez odgovora: $silent")
-            if (found.isNotEmpty()) repeat(5) { n ->
+            if (found.isNotEmpty()) for (n in 0 until 5) {
+                if (stop == null) stop = mustStop()
+                if (stop != null) break
                 text.appendLine().appendLine("--- krug ${n + 1}, ${LocalDateTime.now().format(stamp)}")
                 for (pid in listOf("010C", "010B", "0104", "0149")) {
                     val r = elm.send(pid, 2500)
@@ -196,6 +221,7 @@ class ObdSession private constructor(
                     text.appendLine("21%02X: %s".format(id, d?.let(::hex) ?: "bez odgovora"))
                 }
             }
+            if (stop != null) text.appendLine("PREKINUTO: $stop.")
         } finally {
             progress("Vraćam adapter na OBD…")
             restore(original)
@@ -225,7 +251,12 @@ class ObdSession private constructor(
 
         fun parseVolts(s: String): Double? = Regex("""(\d{1,2}\.\d)\d?\s*V""").find(s)?.groupValues?.get(1)?.toDoubleOrNull()
 
-        suspend fun open(elm: Elm, progress: (String) -> Unit = {}): ObdSession {
+        /** K-line before the adapter's own search, which also tries CAN: a wrong guess there could disturb other modules. */
+        const val SEARCH_ALL = "5430"
+        const val K_LINE = "543"
+
+        /** [protocols]: ELM327 protocol digits to try, in order. While driving this must be just the known one. */
+        suspend fun open(elm: Elm, protocols: String = SEARCH_ALL, progress: (String) -> Unit = {}): ObdSession {
             progress("Podešavam adapter…")
             elm.send("ATZ", 4000)
             for (c in listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATAT1")) elm.send(c)
@@ -234,11 +265,10 @@ class ObdSession private constructor(
             if (id.oneLine.isBlank() && volts.oneLine.isBlank())
                 throw IOException("Povezano, ali ne odgovara kao ELM327. Proveri IP i port.")
 
-            // Automatic first, then the likely protocols by hand, as clones often fail at auto.
             var last = ""
             var ok = false
             var answering = 0
-            for (p in "054361") {
+            for (p in protocols) {
                 progress(if (p == '0') "Tražim ECU…" else "Tražim ECU (protokol $p)…")
                 elm.send("ATSP$p")
                 val r = elm.send("0100", 20000)
