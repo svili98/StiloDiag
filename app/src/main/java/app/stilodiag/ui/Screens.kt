@@ -182,7 +182,7 @@ private fun Bars(c: Controller, st: AppState, short: Boolean, open: (Tab) -> Uni
             modifier = Modifier.clickable(onClickLabel = tr("Otvori praćenje"), role = Role.Button) { open(Tab.Live) },
         ) {
             Text(
-                tr("● Snima se %s", time) + if (st.conn == ConnState.Connecting) tr(" · veza prekinuta, ponovo povezujem") else tr(" · %s redova", st.rows),
+                tr("● Snima se %s (od %s)", time, Controller.clockOf(st.recordingSince)) + if (st.conn == ConnState.Connecting) tr(" · veza prekinuta, ponovo povezujem") else tr(" · %s redova", st.rows),
                 Modifier.fillMaxWidth().heightIn(min = if (short) 32.dp else 48.dp).wrapContentHeight().padding(horizontal = 16.dp),
                 style = MaterialTheme.typography.titleSmall,
             )
@@ -599,6 +599,15 @@ private fun Languages(c: Controller, st: AppState) = FlowRow(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PressureChoice(c: Controller, st: AppState) = FlowRow(
+    horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically,
+) {
+    Muted(tr("Pritisak"))
+    for (u in PressureUnit.entries) FilterChip(selected = st.pressure == u, onClick = { c.setPressure(u) }, label = { Text(u.label) })
+}
+
 private fun openSettings(context: Context, action: String) {
     runCatching { context.startActivity(Intent(action)) }
 }
@@ -716,7 +725,7 @@ private fun LiveScreen(c: Controller, st: AppState, short: Boolean) {
             }
             if (chart.series.isNotEmpty()) items(shownCharts, key = { it.key }) { s ->
                 val commanded = s.pairKey?.takeIf { it in paired }?.let { chart.series[it] ?: emptyList() }
-                SensorChart(s, chart.series[s.key] ?: emptyList(), commanded, chart.marks, chart.now, shownCursor, frozen != null) { cursor = it }
+                SensorChart(s, chart.series[s.key] ?: emptyList(), commanded, chart.marks, chart.now, shownCursor, frozen != null, st.pressure) { cursor = it }
             }
         }
     }
@@ -730,6 +739,7 @@ private fun LiveScreen(c: Controller, st: AppState, short: Boolean) {
                     AssistChip(onClick = c::followAll, label = { Text(tr("Sve")) })
                     AssistChip(onClick = c::followTurbo, label = { Text(tr("Samo turbo")) })
                 }
+                PressureChoice(c, st)
                 st.sensors.forEach { s ->
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -738,7 +748,7 @@ private fun LiveScreen(c: Controller, st: AppState, short: Boolean) {
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Checkbox(s.key !in st.hidden, null)
-                        Text(if (s.unit.isEmpty()) s.name else "${s.name} (${s.unit})")
+                        Text(if (s.unit.isEmpty()) s.name else "${s.name} (${st.pressure.units(s.unit)})")
                     }
                 }
             }
@@ -795,7 +805,7 @@ private fun LiveHeader(
                 AssistChip(onClick = c::mark, label = { Text(tr("Označi")) })
             }
         }
-        if (st.monitoring) Muted(tr("%.1f očitavanja/s").format(st.rate) + if (paused) tr(" · prikaz pauziran") else "")
+        if (st.monitoring) Muted(tr("%.1f očitavanja/s").format(st.rate) + (if (chart.now > 0) " · ${Controller.clockOf(chart.now)}" else "") + if (paused) tr(" · prikaz pauziran") else "")
         val kinds = chart.marks.map { it.kind }.toSet()
         if (kinds.isNotEmpty()) MarkLegend(kinds)
         Spacer(Modifier.height(4.dp))
@@ -843,7 +853,7 @@ private fun LogsScreen(c: Controller, st: AppState) {
                     Text(f.name, fontWeight = FontWeight.SemiBold)
                     Muted(
                         if (active) tr("Snimanje u toku")
-                        else SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.ROOT).format(Date(f.lastModified())) + " · ${(f.length() + 1023) / 1024} KB"
+                        else fileTime(f) + " · ${(f.length() + 1023) / 1024} KB"
                     )
                     if (!active) FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { share(context, f) }) {
@@ -867,6 +877,17 @@ private fun LogsScreen(c: Controller, st: AppState) {
             onDismiss = { toDelete = null }, onConfirm = { c.delete(f) },
         )
     }
+}
+
+/** When it was made; for a recording, from when to when. */
+private fun fileTime(f: File): String {
+    val day = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.ROOT)
+    val end = Date(f.lastModified())
+    val started = Regex("""-(\d{8}-\d{6})\.csv$""").find(f.name)?.groupValues?.get(1) ?: return day.format(end)
+    val start = runCatching { SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).parse(started) }.getOrNull() ?: return day.format(end)
+    val s = ((end.time - start.time) / 1000).coerceAtLeast(0)
+    val sameDay = day.format(start).take(10) == day.format(end).take(10)
+    return day.format(start) + " – " + (if (sameDay) day.format(end).drop(11) else day.format(end)) + " (%d:%02d:%02d)".format(s / 3600, s / 60 % 60, s % 60)
 }
 
 /** The save screen has already created an empty document; it must not be left behind looking like a real one. */

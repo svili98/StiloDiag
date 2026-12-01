@@ -38,12 +38,11 @@ object AdapterSearch {
             while ((System.nanoTime() - start) / 1_000_000 < 1500) {
                 val chunk = link.read(500) ?: continue
                 text.append(String(chunk, Charsets.US_ASCII))
-                if (text.contains('>')) {
-                    val t = text.toString().uppercase()
-                    return "ELM" in t || "OBD" in t || "V1." in t || "V2." in t
-                }
+                if (text.contains('>')) return looksLikeElm(text.toString())
             }
         }
         return false
     }
+
+    fun looksLikeElm(answer: String) = answer.uppercase().let { "ELM" in it || "OBD" in it || "V1." in it || "V2." in it }
 }

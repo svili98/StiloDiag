@@ -89,17 +89,8 @@ class AdapterNetwork private constructor(
         return (gateways + dhcp).mapNotNull { it.hostAddress }.distinct()
     }
 
-    fun dial(host: String, port: Int, timeoutMs: Int): Link {
-        val socket = network.socketFactory.createSocket()
-        try {
-            socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress(host, port), timeoutMs)
-            return TcpLink(socket)
-        } catch (e: Exception) {
-            runCatching { socket.close() }
-            throw e
-        }
-    }
+    fun dial(host: String, port: Int, timeoutMs: Int): Link =
+        TcpLink({ network.socketFactory.createSocket() }, host, port).apply { open(timeoutMs) }
 
     companion object {
         private fun wifi() = NetworkRequest.Builder()
@@ -129,15 +120,49 @@ class AdapterNetwork private constructor(
     }
 }
 
-private class TcpLink(private val socket: Socket) : Link {
-    private val input = socket.getInputStream()
-    private val output = socket.getOutputStream()
+private class TcpLink(private val create: () -> Socket, private val host: String, private val port: Int) : Link {
+    private var socket: Socket? = null
+    private var closed = false
     private val buffer = ByteArray(1024)
 
+    fun open(timeoutMs: Int) {
+        val s = create()
+        // Known before it is connected, so that close() also stops a connection being made.
+        val late = synchronized(this) { closed.also { if (!it) socket = s } }
+        try {
+            if (late) throw IOException(tr("Veza sa adapterom je prekinuta."))
+            s.tcpNoDelay = true
+            s.connect(InetSocketAddress(host, port), timeoutMs)
+        } catch (e: Exception) {
+            runCatching { s.close() }
+            throw e
+        }
+    }
+
+    private fun current() = synchronized(this) { socket } ?: throw IOException(tr("Veza sa adapterom je prekinuta."))
+
+    override val reopens get() = synchronized(this) { !closed }
+
+    override fun reopen(): Boolean {
+        // The old one first: these adapters take one connection at a time, and may need a moment to notice.
+        runCatching { current().close() }
+        repeat(4) {
+            try {
+                open(1500)
+                return true
+            } catch (e: IOException) {
+                if (!reopens) throw e
+                Thread.sleep(400)
+            }
+        }
+        return false
+    }
+
     override fun read(timeoutMs: Int): ByteArray? {
-        socket.soTimeout = timeoutMs.coerceAtLeast(1)
+        val s = current()
+        s.soTimeout = timeoutMs.coerceAtLeast(1)
         val n = try {
-            input.read(buffer)
+            s.getInputStream().read(buffer)
         } catch (_: SocketTimeoutException) {
             return null
         }
@@ -146,11 +171,17 @@ private class TcpLink(private val socket: Socket) : Link {
     }
 
     override fun write(bytes: ByteArray) {
-        output.write(bytes)
-        output.flush()
+        current().getOutputStream().run {
+            write(bytes)
+            flush()
+        }
     }
 
     override fun close() {
-        runCatching { socket.close() }
+        val s = synchronized(this) {
+            closed = true
+            socket
+        }
+        runCatching { s?.close() }
     }
 }

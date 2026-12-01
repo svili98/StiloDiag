@@ -60,6 +60,7 @@ data class AppState(
     val mismatch: String? = null,
     /** "", "sr" or "en"; empty follows the phone. */
     val language: String = "",
+    val pressure: PressureUnit = PressureUnit.Both,
     val codes: Codes? = null,
     val freeze: FreezeFrame? = null,
     /** Text of a running one-off job (reading codes, report...), null when idle. */
@@ -94,7 +95,7 @@ class Controller(private val context: Context, private val log: AppLog) {
     private val logDir = File(context.filesDir, "logs").apply { mkdirs() }
 
     private val _state = MutableStateFlow(
-        AppState(language = prefs.getString("language", "")!!)
+        AppState(language = prefs.getString("language", "")!!, pressure = PressureUnit.of(prefs.getString("pressure", null)))
     )
     val state: StateFlow<AppState> = _state.asStateFlow()
 
@@ -219,6 +220,11 @@ class Controller(private val context: Context, private val log: AppLog) {
         prefs.edit { putString("language", code) }
         Lang.set(code)
         _state.update { it.copy(language = code, status = if (it.conn == ConnState.Off && !it.failed) tr("Nije povezano") else it.status) }
+    }
+
+    fun setPressure(unit: PressureUnit) {
+        prefs.edit { putString("pressure", unit.name) }
+        _state.update { it.copy(pressure = unit) }
     }
 
     fun dismissMismatch() = _state.update { it.copy(mismatch = null) }
@@ -881,5 +887,10 @@ class Controller(private val context: Context, private val log: AppLog) {
         const val WINDOW_MS = 60_000L
         private val WIFI_GONE get() = tr("WiFi adaptera je nestao. Proveri kontakt i poveži se ponovo.")
         fun now() = System.nanoTime() / 1_000_000
+
+        private val clock = DateTimeFormatter.ofPattern("HH:mm:ss")
+
+        /** The time of day of a moment given by [now]. */
+        fun clockOf(t: Long): String = LocalDateTime.now().plusNanos((t - now()) * 1_000_000).format(clock)
     }
 }

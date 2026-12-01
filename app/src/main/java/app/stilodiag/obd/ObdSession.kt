@@ -81,14 +81,14 @@ class ObdSession private constructor(
         }
         if (pid >= Sensors.BLOCK) {
             val r = elm.readBlock(ecuAddress, pid and 0xFF)
-            val d = r.data(0x61, pid and 0xFF) ?: return wanted.map { it to Reading(null, r.explain()) }
+            val d = (if (r.timedOut) null else r.data(0x61, pid and 0xFF)) ?: return wanted.map { it to Reading(null, r.explain()) }
             val raw = hex(d)
             return wanted.map { it to Reading(it.value(d), raw) }
         }
         // Long answers may come in several messages, so the count is only given for short ones.
         val short = wanted.all { it.bytes in 1..4 && it.maskBit < 0 }
         val r = elm.send("01%02X".format(pid) + if (short) suffix else "", 2500)
-        val d = r.data(0x41, pid) ?: return wanted.map { it to Reading(null, r.explain()) }
+        val d = (if (r.timedOut) null else r.data(0x41, pid)) ?: return wanted.map { it to Reading(null, r.explain()) }
         val raw = d.joinToString("") { "%02X".format(it) }
         return wanted.map { it to Reading(it.value(d), raw) }
     }
@@ -230,16 +230,19 @@ class ObdSession private constructor(
         return Elm.maskVin(text.toString())
     }
 
+    /** An answer that was cut short is asked for once more. */
+    private suspend fun twice(ask: suspend () -> ElmReply) = ask().let { if (it.timedOut) ask() else it }
+
     /** With the OBD header set. Null means standing still; otherwise why reading must stop. */
     private suspend fun speedProblem(): String? {
-        val v = elm.send("010D", 2500).data(0x41, 0x0D)
+        val v = twice { elm.send("010D", 2500) }.data(0x41, 0x0D)
         return if (v == null) tr("ECU više ne javlja brzinu") else if (v[0] > 0) tr("auto se pokrenuo") else null
     }
 
     private suspend fun readAllObd(text: StringBuilder, onVin: (String) -> Unit, progress: (String) -> Unit): String? {
         fun section(name: String) = text.appendLine().appendLine("--- $name")
         suspend fun line(command: String) {
-            val r = elm.send(command, 4000)
+            val r = twice { elm.send(command, 4000) }
             if (r.messages.isNotEmpty() || r.timedOut) text.appendLine("$command: ${r.oneLine}${if (r.timedOut) " TIMEOUT" else ""}")
         }
         progress(tr("OBD: greške i freeze frame"))
@@ -262,7 +265,7 @@ class ObdSession private constructor(
         for (pid in 0..0xFF) {
             if (pid % 16 == 0) speedProblem()?.let { return it }
             progress(tr("OBD: PID %02X od FF").format(pid))
-            val r = elm.send("01%02X".format(pid), 2500)
+            val r = twice { elm.send("01%02X".format(pid), 2500) }
             val d = r.data(0x41, pid)
             if (d != null) text.appendLine("%02X %s: %s%s".format(pid, Sensors.name(pid), Sensors.describe(pid, d), if (pid in supported || pid % 32 == 0) "" else tr("  (nije na listi)")))
             else if (r.timedOut || pid in supported) text.appendLine("%02X: %s".format(pid, r.oneLine))
@@ -271,7 +274,7 @@ class ObdSession private constructor(
         section(tr("Testovi (05, 06) i oznake (09)"))
         for (c in listOf("050000", "0600", "0620", "0640")) line(c)
         for (info in listOf(0x00, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A)) line("09%02X".format(info))
-        val vin = vinOf(elm.send("0902", 8000).messages.filter { it.size > 3 && it[0] == 0x49 && it[1] == 0x02 }.flatMap { it.drop(3) })
+        val vin = vinOf(twice { elm.send("0902", 8000) }.messages.filter { it.size > 3 && it[0] == 0x49 && it[1] == 0x02 }.flatMap { it.drop(3) })
         text.appendLine("VIN (09): ${vin ?: tr("ECU ga ne daje")}")
         vin?.let(onVin)
         return null
@@ -292,7 +295,7 @@ class ObdSession private constructor(
         }
         suspend fun mustStop(): String? {
             elm.setObdAddress()
-            val v = elm.send("010D", 2500).data(0x41, 0x0D)
+            val v = twice { elm.send("010D", 2500) }.data(0x41, 0x0D)
             if (v == null) { // not understood this way: go back to plain OBD to ask
                 restore(original)
                 return speedProblem().also { if (it == null) enter() }
@@ -306,14 +309,14 @@ class ObdSession private constructor(
         text.appendLine().appendLine(tr("--- Identifikacija ECU-a (KWP 1A)"))
         for (id in 0x80..0x9F) {
             progress(tr("ECU: identifikacija %02X").format(id))
-            val r = elm.readIdentification(id)
+            val r = twice { elm.readIdentification(id) }
             val d = if (r.timedOut) null else r.data(0x5A, id)
             if (d != null && id == 0x90) {
                 val vin = vinOf(d.toList())
                 text.appendLine("1A90 VIN: ${vin ?: ascii(d)}")
                 vin?.let(onVin)
             } else if (d != null) text.appendLine("1A%02X: %s  \"%s\"".format(id, hex(d), ascii(d)))
-            else if (r.messages.isEmpty()) text.appendLine("1A%02X: %s".format(id, raw(r)))
+            else if (r.messages.isEmpty() || r.timedOut) text.appendLine("1A%02X: %s".format(id, raw(r)))
         }
         mustStop()?.let { return it }
 
@@ -321,7 +324,7 @@ class ObdSession private constructor(
         val faults = linkedSetOf<Pair<Int, Int>>()
         for (kind in listOf(0, 2)) {
             progress(tr("ECU: lista grešaka"))
-            val r = elm.readFaultsByStatus(kind)
+            val r = twice { elm.readFaultsByStatus(kind) }
             text.appendLine("18%02XFF00: %s".format(kind, raw(r)))
             val d = r.messages.firstOrNull { it.size > 1 && it[0] == 0x58 } ?: continue
             for (f in d.drop(2).chunked(3).filter { it.size == 3 && (it[0] != 0 || it[1] != 0) }) {
@@ -331,7 +334,7 @@ class ObdSession private constructor(
         }
         for (code in alsoFaults) Dtc.encode(code)?.let { faults += it }
         for ((h, l) in faults)
-            text.appendLine("17%02X%02X (${Dtc.decode(h, l)}): %s".format(h, l, raw(elm.readFaultStatus(h, l))))
+            text.appendLine("17%02X%02X (${Dtc.decode(h, l)}): %s".format(h, l, raw(twice { elm.readFaultStatus(h, l) })))
 
         text.appendLine().appendLine(tr("--- Blokovi podataka (KWP 21)"))
         val found = mutableListOf<Int>()
@@ -340,7 +343,7 @@ class ObdSession private constructor(
         for (id in 0..0xFF) {
             if (id % 16 == 0) mustStop()?.let { return it }
             progress(tr("ECU: blok %s od FF, nađeno %s", "%02X".format(id), found.size))
-            val r = elm.readLocalId(id)
+            val r = twice { elm.readLocalId(id) }
             if (r.timedOut) text.appendLine(tr("21%02X: nepotpun odgovor: %s").format(id, r.oneLine))
             val d = if (r.timedOut) null else r.data(0x61, id)
             val no = r.messages.firstOrNull { it.size >= 3 && it[0] == 0x7F && it[1] == 0x21 }
@@ -372,7 +375,7 @@ class ObdSession private constructor(
             elm.setPhysicalAddress(ecuAddress)
             for (id in found) {
                 progress(tr("ECU: krug %s od 5, blok %s", n + 1, "%02X".format(id)))
-                val r = elm.readLocalId(id)
+                val r = twice { elm.readLocalId(id) }
                 val d = if (r.timedOut) null else r.data(0x61, id)
                 text.appendLine("21%02X: %s".format(id, d?.let(::hex) ?: tr("bez odgovora")))
             }

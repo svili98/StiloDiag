@@ -95,7 +95,7 @@ class DemoLink(
         val c = if (command.length == 5 && command.startsWith("01")) command.take(4) else command
         if (c.startsWith("AT")) {
             when (c) {
-                "ATZ" -> return "\r\rELM327 v1.5"
+                "ATZ" -> return "\r\rELM327 v1.5".also { echo = true }
                 "ATI" -> return "ELM327 v1.5 (DEMO)"
                 "ATRV" -> return "%.1fV".format(java.util.Locale.ROOT, 13.9 + 0.3 * sin(now() / 4000.0))
                 "ATE0" -> echo = false

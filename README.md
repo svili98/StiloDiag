@@ -22,6 +22,9 @@ Adresa adaptera se traži sama (`AdapterSearch.kt`): poslednja koja je radila, r
 samo u podmreži tog WiFi-ja i samo na portu 35000. Samo utičnice aplikacije idu preko WiFi-ja adaptera; ostatak telefona
 koristi svoju podrazumevanu mrežu. Na Androidu 10+ aplikacija može sama da zatraži WiFi adaptera kao lokalnu mrežu (`AdapterNetwork.kt`).
 
+Kad WiFi deo adaptera stane usred dugog odgovora, otvara se samo nova TCP veza. ELM327 se ne resetuje, pa ECU zadržava sesiju
+i ne čeka se 5 s na novu (`Elm.kt`, `reopened`). U dnevniku tada stoji kako su delovi odgovora stigli.
+
 ## Parametri
 
 Prati se sve što ECU daje: tabela u `Sensors.kt`, a nepoznati PID-ovi kao sirovi bajtovi. Najvažniji se čitaju u svakom krugu.
@@ -36,6 +39,8 @@ Koristi se samo ako se pri povezivanju slaže sa standardnim OBD vrednostima.
 Redovi sa `#` su zaglavlje. Svaki red podataka je jedno očitavanje, jer adapter čita vrednosti jednu po jednu:
 
 `time,elapsed_ms,kind,pid,name,value,unit,raw` (`kind` je `data`, `miss` kad nema odgovora, ili `event`)
+
+Pritisci su u logu i izveštaju uvek u kPa. Na ekranu se bira kPa, bar ili oba (Praćenje, Parametri).
 
 ## Dnevnik
 

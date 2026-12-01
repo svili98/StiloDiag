@@ -13,6 +13,12 @@ interface Link {
     fun read(timeoutMs: Int): ByteArray?
     fun write(bytes: ByteArray)
     fun close()
+
+    /** Whether [reopen] can do anything. */
+    val reopens: Boolean get() = false
+
+    /** Replaces the connection by a fresh one to the same adapter. False when the adapter did not take it. */
+    fun reopen(): Boolean = false
 }
 
 class ElmReply(val command: String, val raw: String, val elapsedMs: Long, val timedOut: Boolean) {
@@ -86,12 +92,12 @@ class Elm(
     suspend fun setObdAddress(): ElmReply = mutex.withLock { exchange("ATSHC233F1", 2000) }
 
     /** KWP2000 service 21: reads one manufacturer data block. Reading only; nothing else of KWP2000 can be sent. */
-    suspend fun readLocalId(id: Int): ElmReply = mutex.withLock { exchange("21%02X".format(id and 0xFF), 2500) }
+    suspend fun readLocalId(id: Int): ElmReply = mutex.withLock { exchange("21%02X".format(id and 0xFF), 2500, IDLE_MS) }
 
     /** KWP2000 service 1A: ECU identification; 90 is the VIN. */
     suspend fun readIdentification(id: Int): ElmReply {
         require(id in 0x80..0x9F)
-        return mutex.withLock { exchange("1A%02X".format(id), 2500) }
+        return mutex.withLock { exchange("1A%02X".format(id), 2500, IDLE_MS) }
     }
 
     /** KWP2000 service 18: the ECU's own fault list with status bytes. Reads only. */
@@ -116,7 +122,7 @@ class Elm(
     /** One manufacturer block between normal OBD requests; the header is switched there and back as one step. */
     suspend fun readBlock(address: Int, id: Int): ElmReply = mutex.withLock {
         exchange("ATSH81%02XF1".format(address and 0xFF), 2000)
-        val r = exchange("21%02X".format(id and 0xFF), 2500)
+        val r = exchange("21%02X".format(id and 0xFF), 2500, IDLE_MS)
         exchange("ATSHC233F1", 2000)
         r
     }
@@ -134,28 +140,33 @@ class Elm(
         onLine(line, ok)
     }
 
-    private fun exchange(command: String, timeoutMs: Int): ElmReply = try {
-        exchangeOrThrow(command, timeoutMs)
+    /** [idleMs]: give up this long after the last piece of a reply that has begun; 0 = wait for the whole [timeoutMs]. */
+    private fun exchange(command: String, timeoutMs: Int, idleMs: Int = 0): ElmReply = try {
+        exchangeOrThrow(command, timeoutMs, idleMs)
     } catch (e: IOException) {
         log("> ${command.padEnd(8)} ! ${e.message}", false)
         throw e
     }
 
-    private fun exchangeOrThrow(command: String, timeoutMs: Int): ElmReply {
+    private fun exchangeOrThrow(command: String, timeoutMs: Int, idleMs: Int): ElmReply {
         val start = System.nanoTime()
         fun ms() = (System.nanoTime() - start) / 1_000_000
         link.write("$command\r".toByteArray(Charsets.US_ASCII))
 
         val sb = StringBuilder()
+        val pieces = StringBuilder()
         var timedOut = false
         while (!sb.contains('>')) {
-            val left = timeoutMs - ms().toInt()
+            var left = timeoutMs - ms().toInt()
+            // Starting up the bus is slow and announced by text; a reply itself comes without pauses.
+            if (idleMs > 0 && sb.isNotBlank() && "BUS" !in sb && "SEARCH" !in sb) left = minOf(left, idleMs)
             val chunk = if (left > 0) link.read(left) else null
             if (chunk == null) {
                 timedOut = true
                 break
             }
             sb.append(String(chunk, Charsets.US_ASCII))
+            pieces.append(" ${chunk.size}B@${ms()}")
         }
         var text = sb.toString().replace(">", "").replace("\u0000", "")
         // Drop the echoed command (echo is on until ATE0 has been processed).
@@ -165,7 +176,7 @@ class Elm(
         val reply = ElmReply(command, text, ms(), timedOut)
         // The VIN is personal, so it does not go into transcripts and the diary, only where the user asked for it.
         val shown = if (command in vinCommands && reply.messages.any { it.size > 4 }) "[VIN]" else reply.oneLine
-        log("> ${command.padEnd(8)} < $shown  [${reply.elapsedMs} ms${if (timedOut) ", TIMEOUT" else ""}]", reply.ok)
+        log("> ${command.padEnd(8)} < $shown  [${reply.elapsedMs} ms${if (timedOut) ", TIMEOUT, delovi:${pieces.ifEmpty { " nema" }}" else ""}]", reply.ok)
         if (timedOut) resync()
         return reply
     }
@@ -176,22 +187,49 @@ class Elm(
      */
     private fun resync() {
         log("(resync)", false)
-        // A space interrupts a running request. A bare CR would make an idle ELM327 repeat its last command.
-        link.write(" ".toByteArray())
-        if (promptThenQuiet(2000)) return
-        // Seen on a real adapter: the WiFi part sits on the end of a reply until something else is sent.
-        link.write("ATI\r".toByteArray())
-        if (promptThenQuiet(6000)) return
+        try {
+            // A space interrupts a running request. A bare CR would make an idle ELM327 repeat its last command.
+            link.write(" ".toByteArray())
+            if (promptThenQuiet(if (link.reopens) 400 else 2000)) return
+            // Seen on a real adapter: the WiFi part sits on the end of a reply until something else is sent.
+            link.write("ATI\r".toByteArray())
+            if (promptThenQuiet(if (link.reopens) 1200 else 6000)) return
+        } catch (e: IOException) {
+            if (!link.reopens) throw e
+        }
+        if (link.reopens && reopened()) return
         // Continuing would risk matching answers to the wrong question.
         throw IOException(tr("Adapter je prestao da odgovara."))
     }
 
-    private fun promptThenQuiet(timeoutMs: Int): Boolean {
+    /**
+     * Seen on a real adapter: its WiFi part stops in the middle of a long reply, while the ELM327 behind it works on
+     * and keeps the session with the ECU. A new connection is enough then; a reset would lose that session, and the ECU
+     * takes a new one only after 5 s. Nothing is sent to the car here, and no command is repeated.
+     */
+    private fun reopened(): Boolean {
+        val start = System.nanoTime()
+        if (!link.reopen()) return false
+        repeat(2) {
+            link.write("ATI\r".toByteArray())
+            val text = StringBuilder()
+            if (!promptThenQuiet(1500, text)) return@repeat
+            // Echo is on only after a reset: then all the settings are gone too.
+            if ("ATI" in text.toString().uppercase()) return false
+            if (!AdapterSearch.looksLikeElm(text.toString())) return@repeat
+            log("(nova veza sa adapterom posle zastoja, ${(System.nanoTime() - start) / 1_000_000} ms)", false)
+            return true
+        }
+        return false
+    }
+
+    private fun promptThenQuiet(timeoutMs: Int, text: StringBuilder = StringBuilder()): Boolean {
         var promptSeen = false
         val start = System.nanoTime()
         fun left() = timeoutMs - ((System.nanoTime() - start) / 1_000_000).toInt()
         while (promptSeen || left() > 0) {
             val chunk = link.read(if (promptSeen) 500 else left().coerceAtLeast(1))
+            chunk?.let { text.append(String(it, Charsets.US_ASCII)) }
             if (chunk == null) {
                 if (promptSeen) return true
             } else if (chunk.contains('>'.code.toByte())) {
@@ -202,6 +240,8 @@ class Elm(
     }
 
     companion object {
+        /** Between two pieces of one reply; on the real car they are tens of ms apart. */
+        private const val IDLE_MS = 700
 
         private val vinCommands = setOf("0902", "1A90")
 

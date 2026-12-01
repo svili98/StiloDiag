@@ -157,7 +157,7 @@ object Sensors {
         Sensor(BLOCK + 0xA1, "A1.d", "Solenoid turbine, rad (Fiat)", "%", 20, Rate.High) { w(it, 10) / 100.0 },
         Sensor(BLOCK + 0xA1, "A1.c", "Temperatura motora (Fiat)", "°C", 20, Rate.Low) { kelvin(it, 8) },
         Sensor(BLOCK + 0xA1, "A1.i", "Temperatura usisa (Fiat)", "°C", 20, Rate.Low) { kelvin(it, 7) },
-        Sensor(BLOCK + 0xA0, "A0", "Fiat blok A0 (sirovo, prvo su obrtaji)", "", 2, Rate.Medium) { w(it).toDouble() },
+        Sensor(BLOCK + 0xA0, "A0", "Fiat blok A0 (sirovo, prvo su obrtaji)", "", 2, Rate.Low) { w(it).toDouble() },
         Sensor(BLOCK + 0xA2, "A2", "Fiat blok A2 (sirovo)", "", 2, Rate.Low) { w(it).toDouble() },
         Sensor(BLOCK + 0xA3, "A3", "Fiat blok A3 (sirovo)", "", 2, Rate.Low) { w(it).toDouble() },
     )

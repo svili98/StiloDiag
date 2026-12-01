@@ -233,7 +233,7 @@ class ObdTest {
         val seen = java.util.concurrent.ConcurrentHashMap<String, Int>()
         val m = Monitor(s, { s.sensors }, { x, _, _ -> seen.merge(x.key, 1, Int::plus) }, { _, _ -> }, { _, _ -> }, {}, { true }, 500)
         withTimeoutOrNull(6000) { m.run() }
-        for (k in listOf("A1.z", "A1.s", "A1.d", "A0", "0C", "0B")) assertTrue("$k $seen", (seen[k] ?: 0) > 3)
+        for (k in listOf("A1.z", "A1.s", "A1.d", "0C", "0B")) assertTrue("$k $seen", (seen[k] ?: 0) > 3)
         assertEquals("codes still read between blocks", listOf("P0046"), s.readCodes().stored)
     }
 
@@ -269,6 +269,101 @@ class ObdTest {
         arm = true
         assertTrue(elm.send("0105", 300).timedOut)
         assertEquals(80.0, s.read(Sensors.of(0x05)!!).value!!, 0.0)
+    }
+
+    /** The other thing the real adapter does: a long reply stops halfway and only a new connection helps. */
+    private class Stalling(val inner: Link, val reset: Boolean = false, val stallOn: (String) -> Boolean) : Link {
+        val sent = mutableListOf<String>()
+        var reopened = 0
+        private var stalled = false
+        private var partial: ByteArray? = null
+        override val reopens get() = true
+        override fun reopen(): Boolean {
+            reopened++
+            stalled = false
+            if (reset) inner.write("ATZ\rATE1\r".toByteArray())
+            return true
+        }
+        override fun write(bytes: ByteArray) {
+            val c = String(bytes).trim()
+            sent += c
+            if (!stalled && stallOn(c)) {
+                stalled = true
+                partial = "61A1189C11460064042403D21D4C03FC0AC30B53".toByteArray()
+            }
+            if (!stalled) inner.write(bytes)
+        }
+        override fun read(timeoutMs: Int): ByteArray? {
+            partial?.let { partial = null; return it }
+            if (!stalled) return inner.read(timeoutMs)
+            Thread.sleep(timeoutMs.toLong())
+            return null
+        }
+        override fun close() = inner.close()
+    }
+
+    @Test fun stalledAdapterGetsANewConnectionButNoReset() = runBlocking {
+        var arm = false
+        val link = Stalling(DemoLink(replyMs = 1, fiat = true, engineRunning = { false })) { c -> (arm && c == "21A1").also { if (it) arm = false } }
+        val lines = mutableListOf<String>()
+        val elm = Elm(link, { t, _ -> lines += t })
+        val s = ObdSession.open(elm)
+        val block = s.sensors.filter { it.pid == Sensors.BLOCK + 0xA1 }
+        assertEquals(5, block.size)
+        link.sent.clear()
+        arm = true
+        val start = System.nanoTime()
+        assertTrue("half a block is not used", s.read(block[0].pid, block).all { it.second.value == null })
+        val took = (System.nanoTime() - start) / 1_000_000
+        assertTrue("took $took ms", took < 4500)
+        assertEquals(1, link.reopened)
+        assertTrue("no reset, no new session, nothing repeated ${link.sent}", link.sent.none { it in listOf("ATZ", "ATPC", "0100") || it.startsWith("ATSP") } && link.sent.count { it == "21A1" } == 1)
+        assertEquals("ends with the OBD header", "ATSHC233F1", link.sent.last())
+        assertTrue(lines.any { "TIMEOUT, delovi: 40B@" in it } && lines.any { "nova veza" in it })
+        assertEquals(80.0, s.read(Sensors.of(0x05)!!).value!!, 0.0)
+        assertTrue(s.read(block[0].pid, block).all { it.second.value != null })
+    }
+
+    @Test fun adapterThatWasResetMeanwhileIsSetUpAgain() = runBlocking {
+        var arm = false
+        val link = Stalling(DemoLink(replyMs = 1, fiat = true, engineRunning = { false }), reset = true) { c -> (arm && c == "21A1").also { if (it) arm = false } }
+        val s = ObdSession.open(Elm(link))
+        arm = true
+        try {
+            s.read(Sensors.BLOCK + 0xA1, s.sensors.filter { it.pid == Sensors.BLOCK + 0xA1 })
+            fail()
+        } catch (_: IOException) {
+        }
+    }
+
+    @Test fun clearingIsNeverSentTwice() = runBlocking {
+        val link = Stalling(DemoLink(replyMs = 1, engineRunning = { false })) { it == "04" }
+        val s = ObdSession.open(Elm(link))
+        assertTrue(s.clearCodes(0) is ClearResult.Refused)
+        assertEquals(1, link.sent.count { it == "04" })
+    }
+
+    @Test fun readEverythingGoesOnAfterAStall() = runBlocking {
+        val once = mutableSetOf<String>()
+        val link = Stalling(DemoLink(replyMs = 1, fiat = true, engineRunning = { false })) { once.remove(it) }
+        val s = ObdSession.open(Elm(link))
+        once += listOf("1A91", "21A1", "2110")
+        val text = s.readEverything("t")
+        assertTrue(text, text.contains("1A91: 3535313930383538") && text.contains("krug 5") && text.contains("2110 ") && !text.contains("PREKINUTO"))
+        assertEquals(3, link.reopened)
+    }
+
+    @Test fun pressureInBarKpaOrBoth() {
+        assertEquals("97.8 kPa (0.98 bar)", PressureUnit.Both.full(97.8, "kPa"))
+        assertEquals("97.8 kPa", PressureUnit.Kpa.full(97.8, "kPa"))
+        assertEquals("1.93 bar", PressureUnit.Bar.full(192.7, "kPa"))
+        assertEquals("-0.95 bar", PressureUnit.Bar.full(-94.9, "kPa"))
+        assertEquals("300 bar", PressureUnit.Bar.full(30000.0, "kPa"))
+        for (u in PressureUnit.entries) assertEquals("850 o/min", u.full(850.0, "o/min"))
+        assertNull(PressureUnit.Both.extra(1.0, "%"))
+        assertEquals("kPa/bar", PressureUnit.Both.units("kPa"))
+        assertEquals(PressureUnit.Both, PressureUnit.of(null))
+        assertEquals(PressureUnit.Bar, PressureUnit.of("Bar"))
     }
 
     private fun spied(inner: Link) = Override(inner, "none", "") { false }

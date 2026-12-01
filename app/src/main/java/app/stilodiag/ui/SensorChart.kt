@@ -32,6 +32,7 @@ import app.stilodiag.Controller
 import app.stilodiag.Mark
 import app.stilodiag.MarkKind
 import app.stilodiag.Point
+import app.stilodiag.PressureUnit
 import app.stilodiag.obd.Rate
 import app.stilodiag.obd.Sensor
 import app.stilodiag.obd.Sensors
@@ -63,6 +64,7 @@ fun SensorChart(
     now: Long,
     cursor: Long?,
     paused: Boolean,
+    pressure: PressureUnit,
     onCursor: (Long?) -> Unit,
 ) {
     val c = LocalChartColors.current
@@ -85,11 +87,14 @@ fun SensorChart(
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(if (commanded != null) sensor.title else sensor.name, color = c.muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
             if (atCursor != null)
-                Text(tr("pre %s s", (now - atCursor.t) / 1000), color = c.muted, style = MaterialTheme.typography.bodySmall)
-            Text(shown?.let { Sensors.format(it.v) } ?: "–", color = c.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-            Text(sensor.unit, color = c.muted, style = MaterialTheme.typography.bodySmall)
+                Text("${Controller.clockOf(atCursor.t)} · ${tr("pre %s s", (now - atCursor.t) / 1000)}", color = c.muted, style = MaterialTheme.typography.bodySmall)
+            Text(shown?.let { pressure.number(it.v, sensor.unit) } ?: "–", color = c.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                pressure.unit(sensor.unit) + (shown?.let { pressure.extra(it.v, sensor.unit) }?.let { " · $it" } ?: ""),
+                color = c.muted, style = MaterialTheme.typography.bodySmall,
+            )
         }
-        if (commanded != null) PairLegend(wantedShown, shown, sensor.unit)
+        if (commanded != null) PairLegend(wantedShown, shown, sensor.unit, pressure)
         Spacer(Modifier.height(4.dp))
         Canvas(
             Modifier
@@ -157,12 +162,14 @@ fun SensorChart(
                 drawCircle(c.line, 4.dp.toPx(), Offset(x(it.t), y(it.v)))
             }
             val style = MaterialThemeLabel.copy(color = c.muted)
-            drawText(measurer, Sensors.format(hi), Offset(2.dp.toPx(), 1.dp.toPx()), style)
-            val low = measurer.measure(Sensors.format(lo), style)
+            drawText(measurer, pressure.number(hi, sensor.unit), Offset(2.dp.toPx(), 1.dp.toPx()), style)
+            val low = measurer.measure(pressure.number(lo, sensor.unit), style)
             drawText(low, topLeft = Offset(2.dp.toPx(), h - low.size.height))
         }
         Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            for (t in listOf("−60 s", "−30 s", if (paused) tr("pauza") else tr("sada"))) Text(t, color = c.muted, fontSize = 10.sp, lineHeight = 12.sp)
+            val end = Controller.clockOf(now)
+            for (t in listOf(Controller.clockOf(start), Controller.clockOf(start + Controller.WINDOW_MS / 2), if (paused) "${tr("pauza")} $end" else end))
+                Text(t, color = c.muted, fontSize = 10.sp, lineHeight = 12.sp)
         }
     }
 }
@@ -170,7 +177,7 @@ fun SensorChart(
 /** Names the two lines and gives both values; they are told apart by dash, not only by color. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PairLegend(wanted: Point?, actual: Point?, unit: String) {
+private fun PairLegend(wanted: Point?, actual: Point?, unit: String, pressure: PressureUnit) {
     val c = LocalChartColors.current
     FlowRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         for (isActual in listOf(true, false)) {
@@ -183,13 +190,13 @@ private fun PairLegend(wanted: Point?, actual: Point?, unit: String) {
                     )
                 }
                 Text(
-                    "${if (isActual) tr("stvarno") else tr("zadato")} ${p?.let { Sensors.format(it.v) } ?: "–"} ${unit}",
+                    "${if (isActual) tr("stvarno") else tr("zadato")} ${p?.let { pressure.full(it.v, unit) } ?: "–"}",
                     style = MaterialTheme.typography.bodySmall, color = c.muted,
                 )
             }
         }
         if (wanted != null && actual != null) Text(
-            tr("razlika %s %s", Sensors.format(Math.round((actual.v - wanted.v) * 10) / 10.0), unit),
+            tr("razlika %s", pressure.full(Math.round((actual.v - wanted.v) * 10) / 10.0, unit)),
             style = MaterialTheme.typography.bodySmall, color = c.muted,
         )
     }
